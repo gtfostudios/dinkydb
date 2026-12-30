@@ -1,0 +1,38 @@
+[package]
+name = "dinkydb-codec"
+version = "0.9.6"
+edition.workspace = true
+license.workspace = true
+description = "Embedded columnar database codecs (FastLanes, LeCo, ALP/ALPRD, FSST+, Roaring), bomb-capped LZ4, and streaming HTTP codecs backed by dinkydb-hw"
+
+[lib]
+name = "dinkydb_codec"
+crate-type = ["rlib"]
+
+[features]
+default = ["columnar", "lz4"]
+http-codecs = []
+columnar = []
+lz4 = ["dep:lz4_flex"]
+
+[dependencies]
+dinkydb-hw = { path = "../dinkydb-hw" }
+anyhow = "1"
+base64 = "0.22"
+brotli = { version = "9.1", default-features = false, features = ["std", "portable-float", "disable-timer"] }
+bytes = "1"
+crc32fast = "1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+lz4_flex = { version = "0.12", default-features = false, features = ["std", "frame", "checked-decode"], optional = true }
+sha2 = "0.10"
+zlib-rs = { version = "0.6", features = ["vpclmulqdq"] }
+zstd = { version = "0.14", features = ["zdict_builder"] }
+
+[target.'cfg(all(target_arch = "aarch64", unix))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("full", "zopfli"))'] }

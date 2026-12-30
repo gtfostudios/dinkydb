@@ -1,0 +1,15 @@
+name = "dinkydb-search"
+tier = "public"
+lang = "rust"
+bindings = ["rust"]
+capabilities = ["vamana", "rabitq", "bm25", "wand", "rrf", "hybrid-search", "ann", "vector-search"]
+synonyms = ["search", "rag", "embedding", "fulltext", "vector", "index", "similarity"]
+replaces = []
+docs_refs = ["RUST_OPTIMIZATION_AND_BEST_PRACTICES.md#6"]
+notes = "Standalone #![forbid(unsafe_code)] RaBitQ 1-bit + parallel Vamana ANN + Block-Max WAND BM25 + Reciprocal Rank Fusion hybrid search."
+
+[recipes]
+rust = """
+dinkydb-search = { git = "https://github.com/gtfostudios/dinkydb.git", tag = "v0.4.2" }
+use dinkydb_search::{Bm25Index, VamanaIndex, HybridIndex};
+"""

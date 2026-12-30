@@ -1,0 +1,38 @@
+[package]
+name = "dinkydb-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase 0 reproducible oracle benchmark harness comparing bundled SQLite vs central GTFO primitives"
+
+[[bin]]
+name = "phase0-baseline"
+path = "src/main.rs"
+
+[[bin]]
+name = "v01-head-to-head"
+path = "src/bin/v01_head_to_head.rs"
+
+[[bin]]
+name = "v02-htap-bench"
+path = "src/bin/v02_htap_bench.rs"
+
+[[bin]]
+name = "v03-suite-bench"
+path = "src/bin/v03_suite_bench.rs"
+
+[[bin]]
+name = "ram-cpu-bench"
+path = "src/bin/ram_cpu_bench.rs"
+
+[[bin]]
+name = "server-fleet-bench"
+path = "src/bin/server_fleet_bench.rs"
+
+[dependencies]
+dinkydb = { path = "../dinkydb", features = ["io-uring"] }
+dinkydb-server = { path = "../dinkydb-server", features = ["legacy-file-import"] }
+dinkydb-math = { workspace = true }
+dinkydb-sec = { workspace = true }
+rusqlite = { version = "0.44", features = ["bundled"] }
+dinkydb-codec = { workspace = true }

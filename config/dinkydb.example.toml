@@ -1,0 +1,54 @@
+# dinkydb runtime configuration profile example
+#
+# Portable per-database invariants (page size, checksums, MVCC mode, compression defaults)
+# live inside the `.dinky` file header. This file tunes host/runtime resources and named profiles.
+
+profile = "htap-fast"
+
+[storage]
+# 4096 or 16384 bytes (16 KiB recommended for NVMe / modern ARM64 flash)
+page_size_bytes = 16384
+# posix | io_uring_direct (Linux)
+io_engine = "posix"
+# Always-on BLAKE3 (page_id, epoch, payload) integrity tags
+verify_checksums_on_read = true
+# Out-of-place page bin-packing + lifetime grouping (cuts flash write amplification)
+flash_nowa_packing = true
+
+[memory]
+# Hard user-space buffer pool cap (no OS mmap)
+buffer_pool_mib = 128
+# Promote hot skewed records into the in-memory top tier (2-Tree)
+hot_record_tier_mib = 16
+
+[concurrency]
+# si (Snapshot Isolation default) | ssi (Serializable Snapshot Isolation)
+isolation = "si"
+# Automatic bounded retry count on MVCC write-write Conflict
+conflict_retries = 4
+# Group-commit batch window in microseconds (0 = immediate per-commit fdatasync)
+group_commit_window_us = 1000
+wal_max_mib = 64
+
+[durability]
+# group_commit | strict_fsync | checkpoint_sync
+mode = "group_commit"
+
+[profiles.edge-flash]
+durability.mode = "checkpoint_sync"
+storage.flash_nowa_packing = true
+memory.buffer_pool_mib = 64
+
+[profiles.strict-acid]
+durability.mode = "strict_fsync"
+concurrency.isolation = "ssi"
+concurrency.group_commit_window_us = 0
+
+[profiles.htap-fast]
+durability.mode = "group_commit"
+memory.buffer_pool_mib = 256
+storage.page_size_bytes = 16384
+
+[profiles.ephemeral-cache]
+durability.mode = "checkpoint_sync"
+memory.buffer_pool_mib = 64

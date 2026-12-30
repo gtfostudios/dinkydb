@@ -1,0 +1,28 @@
+[package]
+name = "dinkydb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast, compact, memory-safe embedded HTAP database in Rust"
+
+[features]
+default = []
+io-uring = ["dinkydb-io/io-uring"]
+locale-icu = ["dinkydb-exec/locale-icu"]
+
+[dependencies]
+dinkydb-core = { path = "../dinkydb-core" }
+dinkydb-exec = { path = "../dinkydb-exec" }
+dinkydb-io = { path = "../dinkydb-io" }
+dinkydb-ivm = { path = "../dinkydb-ivm" }
+dinkydb-json = { path = "../dinkydb-json" }
+dinkydb-pax = { path = "../dinkydb-pax" }
+dinkydb-search = { path = "../dinkydb-search" }
+dinkydb-sql = { path = "../dinkydb-sql" }
+dinkydb-sync = { path = "../dinkydb-sync" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+dinkydb-sim = { path = "../dinkydb-sim" }
+dinkydb-math = { workspace = true }
+rusqlite = { version = "0.44", features = ["bundled"] }

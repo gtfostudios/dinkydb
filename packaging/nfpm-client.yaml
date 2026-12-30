@@ -1,0 +1,21 @@
+name: "dinky-client"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+section: "database"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Interactive & scriptable terminal SQL console client for DinkyDB (DNKY v2 RPC + local .dinky files)"
+homepage: "https://github.com/gtfostudios/dinkydb"
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: "${PKG_BIN_DIR}/dinky-client"
+    dst: "/usr/bin/dinky-client"
+    file_info:
+      mode: 0755
+  - src: "./config/dinky-client.example.toml"
+    dst: "/etc/dinky-client/dinky-client.toml"
+    type: "config|noreplace"
+    file_info:
+      mode: 0644

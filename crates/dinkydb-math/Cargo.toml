@@ -1,0 +1,28 @@
+[package]
+name = "dinkydb-math"
+version = "0.3.0"
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust, #![forbid(unsafe_code)] statistics, streaming histograms, EWMA, PRNG, sketches, point/range filters, learned indexes, spatial indexes, decimals, vector quantization, and O(n) matchers"
+
+[lib]
+name = "dinkydb_math"
+crate-type = ["rlib"]
+
+[features]
+default = ["stats", "prng", "hash", "matchers"]
+stats = []
+prng = []
+hash = []
+sketch = []
+cache = ["sketch"]
+filters = ["sketch"]
+learned = []
+spatial = []
+decimal = []
+vec = []
+matchers = ["dep:aho-corasick", "dep:regex"]
+
+[dependencies]
+aho-corasick = { version = "1", optional = true }
+regex = { version = "1", optional = true }

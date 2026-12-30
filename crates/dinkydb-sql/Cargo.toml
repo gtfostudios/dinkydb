@@ -1,0 +1,11 @@
+[package]
+name = "dinkydb-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency clean-room SQL lexer, parser, AST, and strict schema binder for dinkydb (incl. CREATE LIVE VIEW)"
+
+[dependencies]
+dinkydb-core = { path = "../dinkydb-core" }
+dinkydb-hw = { workspace = true }
+thiserror = { workspace = true }

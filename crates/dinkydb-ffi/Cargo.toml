@@ -1,0 +1,20 @@
+[package]
+name = "dinkydb-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI (libdinkydb.so), PHP 8.2+ FFI, and optional Android JNI bindings for dinkydb"
+
+[lib]
+name = "dinkydb_ffi"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+jni = ["dep:jni"]
+
+[dependencies]
+dinkydb = { path = "../dinkydb" }
+jni = { version = "0.21", optional = true }
+serde_json = "1"
+zeroize = "1"

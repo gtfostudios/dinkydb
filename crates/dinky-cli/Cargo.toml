@@ -1,0 +1,32 @@
+[package]
+name = "dinky-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for dinkydb (init, inspect, exec, backup, dump, restore, check, admin, kms, vacuum, wal, diff, top, bench, convert, serve, kb)"
+
+[[bin]]
+name = "dinky"
+path = "src/main.rs"
+
+[features]
+default = []
+legacy-file-import = ["dinkydb-server/legacy-file-import"]
+legacy-wire-import = ["dinkydb-server/legacy-wire-import"]
+
+[dependencies]
+bytes = "1"
+dinky-shell = { path = "../dinky-shell" }
+dinkydb = { path = "../dinkydb" }
+dinkydb-core = { path = "../dinkydb-core" }
+dinkydb-io = { path = "../dinkydb-io" }
+dinkydb-search = { path = "../dinkydb-search" }
+dinkydb-server = { path = "../dinkydb-server" }
+dinkydb-sync = { path = "../dinkydb-sync" }
+dinkydb-hw = { workspace = true }
+dinkydb-math = { workspace = true }
+dinkydb-sandbox = { workspace = true }
+dinkydb-sec = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+dinkydb-codec = { workspace = true, features = ["http-codecs"] }

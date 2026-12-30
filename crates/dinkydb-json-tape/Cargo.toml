@@ -1,0 +1,22 @@
+[package]
+name = "dinkydb-json-tape"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Hardened, zero-copy SWAR/SIMD Rust RFC 8259 JSON tape, RFC 6901 Pointer, RFC 8785 JCS canonicalization, and JSON Schema engine"
+
+[lib]
+name = "dinkydb_json_tape"
+crate-type = ["rlib"]
+
+[features]
+default = ["tape", "pointer", "canonical"]
+tape = []
+pointer = ["tape"]
+json5 = ["tape"]
+canonical = ["tape"]
+schema = ["tape", "pointer"]
+ffi = ["tape", "pointer", "json5", "canonical", "schema"]
+
+[dependencies]
+memchr = "2"

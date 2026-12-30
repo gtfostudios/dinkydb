@@ -1,0 +1,13 @@
+[package]
+name = "dinkydb-pax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Adaptive cold PAX columnar segments (FastLanes/LeCo/ALP/DICT-FSST+/Roaring), BRIN, Grafite & PGM/RadixSpline cold indexes for dinkydb"
+
+[dependencies]
+dinkydb-core = { path = "../dinkydb-core" }
+dinkydb-io = { path = "../dinkydb-io" }
+dinkydb-math = { workspace = true }
+dinkydb-codec = { workspace = true }
+thiserror = { workspace = true }

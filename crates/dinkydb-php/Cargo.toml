@@ -1,0 +1,19 @@
+[package]
+name = "dinkydb-php"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust Zend PHP 8.5 NTS extension (dinkydb.so) speaking DNKY v2 with shape-cloned HashTables, refcounted dictionary strings, and memfd zero-copy bulk transport"
+
+[lib]
+name = "dinkydb_php"
+crate-type = ["cdylib"]
+
+[dependencies]
+dinkydb = { path = "../dinkydb" }
+dinkydb-server = { path = "../dinkydb-server" }
+dinkydb-wire-client = { path = "../dinkydb-wire-client" }
+dinkydb-math = { workspace = true }
+dinkydb-php-abi = { workspace = true }
+dinkydb-sec = { workspace = true }
+libc = "0.2"

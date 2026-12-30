@@ -1,0 +1,36 @@
+[package]
+name = "dinkydb-net"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust, #![forbid(unsafe_code)] networking primitives: IPv4/IPv6 CIDR matching, SSRF bogon classification, trusted-proxy resolution, PROXY Protocol v1/v2, and OOM-safe rate limiters"
+
+[lib]
+name = "dinkydb_net"
+crate-type = ["rlib"]
+
+[features]
+default = ["cidr", "ssrf", "proxy", "ratelimit", "wol", "idna", "dns-cache", "happy-eyeballs"]
+cidr = []
+ssrf = ["cidr"]
+proxy = ["cidr", "ssrf"]
+ratelimit = ["cidr"]
+wol = []
+idna = []
+dns-cache = []
+happy-eyeballs = []
+tokio = ["happy-eyeballs", "dep:tokio"]
+stun = []
+tune = ["dep:socket2"]
+mtls = ["dep:rcgen", "dep:rustls", "dep:rustls-pki-types", "dep:dinkydb-sec"]
+
+[dependencies]
+dinkydb-sec = { path = "../dinkydb-sec", default-features = false, features = ["ct", "hash"], optional = true }
+rcgen = { version = "0.13", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
+socket2 = { version = "0.5", features = ["all"], optional = true }
+tokio = { version = "1", default-features = false, features = ["net", "time"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "net", "time"] }

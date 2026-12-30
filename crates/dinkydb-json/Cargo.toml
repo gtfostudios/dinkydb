@@ -1,0 +1,13 @@
+[package]
+name = "dinkydb-json"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Auto-shredded subcolumnar JSONB storage powered by dinkydb-json-tape and dinkydb-codec::columnar"
+
+[dependencies]
+dinkydb-core = { path = "../dinkydb-core" }
+dinkydb-hw = { workspace = true }
+dinkydb-json-tape = { workspace = true }
+dinkydb-codec = { workspace = true }
+thiserror = { workspace = true }

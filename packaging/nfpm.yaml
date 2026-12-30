@@ -1,0 +1,42 @@
+name: "dinkydb"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+section: "database"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Embedded & networked Rust HTAP SQL database server (dinky) and interactive SQL console client (dinky-client)"
+homepage: "https://github.com/gtfostudios/dinkydb"
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: "${PKG_BIN_DIR}/dinky"
+    dst: "/usr/bin/dinky"
+    file_info:
+      mode: 0755
+  - src: "${PKG_BIN_DIR}/dinky-client"
+    dst: "/usr/bin/dinky-client"
+    file_info:
+      mode: 0755
+  - src: "./packaging/dinkydb.service"
+    dst: "/lib/systemd/system/dinkydb.service"
+    file_info:
+      mode: 0644
+  - src: "./config/dinkydb.example.toml"
+    dst: "/etc/dinkydb/dinkydb.toml"
+    type: "config|noreplace"
+    file_info:
+      mode: 0640
+  - src: "./config/dinky-client.example.toml"
+    dst: "/etc/dinky-client/dinky-client.toml"
+    type: "config|noreplace"
+    file_info:
+      mode: 0644
+  - dst: "/var/lib/dinkydb"
+    type: "dir"
+    file_info:
+      mode: 0750
+
+scripts:
+  postinstall: "./packaging/postinstall.sh"
+  preremove: "./packaging/preremove.sh"

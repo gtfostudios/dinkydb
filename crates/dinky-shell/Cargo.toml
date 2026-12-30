@@ -1,0 +1,19 @@
+[package]
+name = "dinky-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared #![forbid(unsafe_code)] interactive SQL shell core, VT100 line editor, SIMD-sanitized result formatters, and TOML v1.1 profile config for lemmein tabs and dinky-client CLIs"
+
+[dependencies]
+dinkydb = { path = "../dinkydb" }
+dinkydb-server = { path = "../dinkydb-server" }
+dinkydb-sql = { path = "../dinkydb-sql" }
+dinkydb-config = { workspace = true }
+dinkydb-hw = { workspace = true }
+dinkydb-math = { workspace = true }
+dinkydb-sec = { path = "../dinkydb-sec", default-features = false, features = ["blake3", "ct", "fs", "path", "redact"] }
+dinkydb-json-tape = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }

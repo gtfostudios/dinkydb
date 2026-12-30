@@ -1,0 +1,10 @@
+[package]
+name = "dinkydb-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic Simulation Testing (DST) virtual storage & fault-injection harness for dinkydb"
+
+[dependencies]
+dinkydb-io = { path = "../dinkydb-io" }
+dinkydb-math = { workspace = true }

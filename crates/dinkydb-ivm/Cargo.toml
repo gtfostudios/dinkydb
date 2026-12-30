@@ -1,0 +1,10 @@
+[package]
+name = "dinkydb-ivm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded transactional Z-set incremental view maintenance (CREATE LIVE VIEW) for dinkydb"
+
+[dependencies]
+dinkydb-core = { path = "../dinkydb-core" }
+thiserror = { workspace = true }

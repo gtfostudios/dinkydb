@@ -1,0 +1,17 @@
+[package]
+name = "dinkydb-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Page I/O abstraction, optional Linux io_uring O_DIRECT backend, BLAKE3 integrity framing, and ARM64-safe 64B-aligned OLC primitives for dinkydb"
+
+[features]
+default = []
+io-uring = ["dep:io-uring"]
+
+[dependencies]
+dinkydb-sec = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7", optional = true }

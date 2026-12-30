@@ -1,0 +1,18 @@
+[package]
+name = "dinkydb-wire-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe (#![forbid(unsafe_code)]) persistent DNKY v2 worker client, W-TinyLFU plan cache, BinaryFuse8 filter, and SIMD JSON/Vector helpers for dinkydb-php"
+
+[dependencies]
+dinkydb = { path = "../dinkydb" }
+dinkydb-server = { path = "../dinkydb-server" }
+dinkydb-hw = { workspace = true }
+dinkydb-math = { workspace = true }
+dinkydb-net = { workspace = true }
+dinkydb-sec = { workspace = true }
+dinkydb-json-tape = { workspace = true }
+dinkydb-codec = { workspace = true }
+thiserror = { workspace = true }
+zeroize = "1"

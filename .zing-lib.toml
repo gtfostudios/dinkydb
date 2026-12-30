@@ -1,0 +1,25 @@
+name = "dinkydb"
+tier = "public"
+lang = "rust"
+bindings = ["rust", "c-abi", "php", "jni", "cli"]
+capabilities = ["htap", "embedded-db", "btree", "pax", "mvcc", "bm25", "vamana", "rabitq", "rtree", "ivm", "prolly-sync", "tpm2-kms", "dnky-v2", "php-zend"]
+synonyms = ["database", "sql", "sqlite", "vector", "search", "embedded", "storage", "kms", "tpm2", "sync"]
+replaces = ["rusqlite", "libsqlite3-sys", "sqlite", "sqlite3"]
+docs_refs = ["RUST_OPTIMIZATION_AND_BEST_PRACTICES.md#1.5", "PHP_EXTENSIONS_STANDARD.md"]
+notes = "Public standalone single-file embedded HTAP DB (replaces SQLite): MVCC, PAX columnar, BM25/Vamana, R-Tree, Prolly sync, TPM2/DKMS KMS, and DNKY v2 PHP Zend extension."
+
+[profiles]
+default = []
+linux-fast = ["io-uring"]
+full = ["io-uring", "locale-icu"]
+
+[recipes]
+rust = """
+dinkydb = { git = "https://github.com/gtfostudios/dinkydb.git", tag = "v0.4.2" }
+use dinkydb::Database;
+"""
+php = """
+// Native PHP 8.5 Zend extension (dinkydb.so, built on dinkydb-php-abi):
+$db = new DinkyDb\\Client('unix:///run/dinkydb/dinkydb-rpc.sock', 'app_main');
+$val = $db->value('SELECT value FROM settings WHERE key = ?', ['theme']);
+"""

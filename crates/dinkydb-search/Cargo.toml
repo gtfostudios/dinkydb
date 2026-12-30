@@ -1,0 +1,12 @@
+[package]
+name = "dinkydb-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native ACID hybrid search: RaBitQ 1-bit SIMD vector quantization, Vamana graph, Block-Max WAND BM25, and RRF fusion"
+
+[dependencies]
+dinkydb-core = { path = "../dinkydb-core" }
+dinkydb-hw = { workspace = true }
+dinkydb-math = { workspace = true }
+thiserror = { workspace = true }

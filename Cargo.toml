@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dinkydb-config",
+    "crates/dinkydb-hw",
+    "crates/dinkydb-sandbox",
+    "crates/dinkydb-php-abi",
+    "crates/dinkydb-math",
+    "crates/dinkydb-net",
+    "crates/dinkydb-sec",
+    "crates/dinkydb-json-tape",
+    "crates/dinkydb-codec",
+    "crates/dinkydb-io",
+    "crates/dinkydb-core",
+    "crates/dinkydb-pax",
+    "crates/dinkydb-sql",
+    "crates/dinkydb-ivm",
+    "crates/dinkydb-exec",
+    "crates/dinkydb-search",
+    "crates/dinkydb-json",
+    "crates/dinkydb-sync",
+    "crates/dinkydb-server",
+    "crates/dinkydb-sim",
+    "crates/dinkydb",
+    "crates/dinkydb-ffi",
+    "crates/dinkydb-wire-client",
+    "crates/dinkydb-php",
+    "crates/dinky-cli",
+    "crates/dinky-shell",
+    "crates/dinky-client",
+    "crates/dinkydb-bench",
+]
+
+[workspace.package]
+version = "0.4.2"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+dinkydb-config = { path = "crates/dinkydb-config" }
+dinkydb-hw = { path = "crates/dinkydb-hw" }
+dinkydb-math = { path = "crates/dinkydb-math", default-features = false, features = ["stats", "prng", "sketch", "cache", "filters", "hash", "learned", "spatial", "decimal", "vec"] }
+dinkydb-net = { path = "crates/dinkydb-net", default-features = false, features = ["cidr", "ssrf", "tune", "ratelimit"] }
+dinkydb-php-abi = { path = "crates/dinkydb-php-abi" }
+dinkydb-sandbox = { path = "crates/dinkydb-sandbox" }
+dinkydb-sec = { path = "crates/dinkydb-sec", default-features = false, features = ["blake3", "aead", "ct", "fs", "path"] }
+dinkydb-json-tape = { path = "crates/dinkydb-json-tape", default-features = false, features = ["tape", "pointer", "canonical"] }
+dinkydb-codec = { path = "crates/dinkydb-codec", default-features = false, features = ["columnar", "lz4"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Distribution profile for standalone `dinky` CLI/server binary (keeps `panic = "unwind"`
+# in `[profile.release]` so `dinkydb-ffi` / `dinkydb-php` `cdylib`s can `catch_unwind`).
+[profile.release-dist]
+inherits = "release"
+lto = "fat"
+panic = "abort"

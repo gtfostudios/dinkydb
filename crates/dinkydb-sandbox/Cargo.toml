@@ -1,0 +1,9 @@
+[package]
+name = "dinkydb-sandbox"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Unprivileged Linux kernel self-sandbox (Landlock ABI v1-v7 filesystem & TCP rules + W^X seccomp-bpf with TSYNC) with graceful cross-OS degradation"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

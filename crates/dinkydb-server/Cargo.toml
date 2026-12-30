@@ -1,0 +1,20 @@
+[package]
+name = "dinkydb-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multi-database SQL wire server, Unix-socket binary RPC server/client, and optional offline legacy database importers for dinkydb"
+
+[features]
+default = []
+legacy-file-import = ["dep:rusqlite"]
+legacy-wire-import = []
+
+[dependencies]
+dinkydb = { path = "../dinkydb" }
+dinkydb-core = { path = "../dinkydb-core" }
+dinkydb-sql = { path = "../dinkydb-sql" }
+dinkydb-sec = { workspace = true }
+dinkydb-codec = { workspace = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+thiserror = { workspace = true }

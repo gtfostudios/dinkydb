@@ -1,0 +1,25 @@
+[package]
+name = "dinkydb-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rule & cost-based RPT query optimizer and hybrid OLTP fast-path + 1024-row vectorized execution engine for dinkydb"
+
+[features]
+default = []
+locale-icu = ["dep:icu_collator", "dep:icu_locale_core"]
+
+[dependencies]
+dinkydb-core = { path = "../dinkydb-core" }
+dinkydb-io = { path = "../dinkydb-io" }
+dinkydb-ivm = { path = "../dinkydb-ivm" }
+dinkydb-json = { path = "../dinkydb-json" }
+dinkydb-pax = { path = "../dinkydb-pax" }
+dinkydb-search = { path = "../dinkydb-search" }
+dinkydb-sql = { path = "../dinkydb-sql" }
+dinkydb-hw = { workspace = true }
+dinkydb-math = { workspace = true }
+icu_collator = { version = "2", optional = true }
+icu_locale_core = { version = "2", optional = true }
+dinkydb-json-tape = { workspace = true }
+thiserror = { workspace = true }

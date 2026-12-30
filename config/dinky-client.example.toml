@@ -1,0 +1,35 @@
+# dinky-client TOML v1.1 configuration example
+#
+# Discovery precedence:
+#   1. --config <PATH>
+#   2. ./dinky-client.toml
+#   3. ~/.config/dinky-client/dinky-client.toml (Windows: %APPDATA%\dinky-client\dinky-client.toml)
+#   4. /etc/dinky-client/dinky-client.toml
+# CLI flags and DINKY_* environment variables always override file values.
+
+host = "127.0.0.1"
+port = 3466
+format = "box"
+color = true
+timing = true
+connect_timeout_ms = 3000
+io_timeout_ms = 30000
+history_max_entries = 1000
+
+# Named profiles selectable via `dinky-client @local` or `dinky-client @remote`
+[profiles.local]
+host = "127.0.0.1"
+port = 3466
+database = "default"
+format = "box"
+
+# [profiles.remote]
+# host = "db.example.lan"
+# port = 3466
+# database = "app"
+# password_file = "/etc/dinkydb/client.pass"
+# format = "box"
+
+# [profiles.embedded]
+# file = "/var/lib/dinkydb/app.dinky"
+# format = "box"

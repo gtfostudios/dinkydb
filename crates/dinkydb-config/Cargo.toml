@@ -1,0 +1,8 @@
+[package]
+name = "dinkydb-config"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, #![forbid(unsafe_code)] 4-tier TOML configuration discovery, strict env overrides, systemd credential loading, key-typo auditing, and secret-redacted config dumps"
+
+[dependencies]

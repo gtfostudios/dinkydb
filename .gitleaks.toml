@@ -1,0 +1,4 @@
+title = "bunyip-dns gitleaks config"
+
+[extend]
+useDefault = true

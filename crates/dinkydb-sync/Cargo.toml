@@ -1,0 +1,18 @@
+[package]
+name = "dinkydb-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BLAKE3 Prolly/Merkle tree branching, time-travel, O(diff) delta sync, and per-page XChaCha20-Poly1305 AEAD encryption"
+
+[dependencies]
+dinkydb-core = { path = "../dinkydb-core" }
+dinkydb-io = { path = "../dinkydb-io" }
+dinkydb-sec = { workspace = true }
+thiserror = { workspace = true }
+zeroize = "1"
+
+[dev-dependencies]
+dinkydb = { path = "../dinkydb" }
+dinkydb-sim = { path = "../dinkydb-sim" }
+dinkydb-math = { workspace = true }
