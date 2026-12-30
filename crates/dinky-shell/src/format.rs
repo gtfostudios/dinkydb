@@ -25,6 +25,8 @@ pub enum OutputFormat {
     Json,
     /// Newline-delimited JSON objects (NDJSON, streaming-friendly).
     Ndjson,
+    /// GTFO Agent-Readable Compact TSV (`@dinky-client` + `#rows[shown/total]` + `> omitted=`).
+    Ai,
 }
 
 impl OutputFormat {
@@ -37,6 +39,7 @@ impl OutputFormat {
             "tsv" | "tab" => Some(Self::Tsv),
             "json" => Some(Self::Json),
             "ndjson" | "jsonl" => Some(Self::Ndjson),
+            "ai" => Some(Self::Ai),
             _ => None,
         }
     }
@@ -50,6 +53,7 @@ impl OutputFormat {
             Self::Tsv => "tsv",
             Self::Json => "json",
             Self::Ndjson => "ndjson",
+            Self::Ai => "ai",
         }
     }
 }
@@ -62,9 +66,8 @@ pub fn sanitize_terminal_cell(raw: &str) -> String {
     // Fast path: SIMD scan checks for ESC (0x1b), CR/LF, or any remaining control/high bytes.
     let has_esc = scan_byte(bytes, 0x1b, 0) < len;
     let has_nl = scan_any2(bytes, b'\n', b'\r', 0) < len;
-    let has_other_ctrl_or_high = !has_esc
-        && !has_nl
-        && bytes.iter().any(|&b| !(0x20..0x7f).contains(&b));
+    let has_other_ctrl_or_high =
+        !has_esc && !has_nl && bytes.iter().any(|&b| !(0x20..0x7f).contains(&b));
     if !has_esc && !has_nl && !has_other_ctrl_or_high {
         return raw.to_string();
     }
@@ -231,6 +234,13 @@ pub fn render_result_rows(
         OutputFormat::Tsv => render_delimited(columns, rows, '\t'),
         OutputFormat::Json => render_json(columns, rows, false),
         OutputFormat::Ndjson => render_json(columns, rows, true),
+        OutputFormat::Ai => crate::ai::render_ai_rows(
+            "dinky-client",
+            columns,
+            rows,
+            crate::ai::DEFAULT_AI_TOP,
+            None,
+        ),
     }
 }
 
@@ -404,7 +414,11 @@ fn render_expanded(columns: &[String], rows: &[Vec<Value>], use_color: bool) -> 
     let reset = if use_color { "\x1b[0m" } else { "" };
 
     for (idx, row) in rows.iter().enumerate() {
-        let _ = writeln!(out, "{dim}─[ RECORD {} ]────────────────────{reset}", idx + 1);
+        let _ = writeln!(
+            out,
+            "{dim}─[ RECORD {} ]────────────────────{reset}",
+            idx + 1
+        );
         for (c, hdr) in headers.iter().enumerate() {
             let val = row.get(c).unwrap_or(&Value::Null);
             let formatted = format_value(val, true);
@@ -415,7 +429,10 @@ fn render_expanded(columns: &[String], rows: &[Vec<Value>], use_color: bool) -> 
                 out.push(' ');
             }
             if matches!(val, Value::Null) {
-                let _ = writeln!(out, "{key_c}{hdr}{reset} {dim}│{reset} {null_c}{first}{reset}");
+                let _ = writeln!(
+                    out,
+                    "{key_c}{hdr}{reset} {dim}│{reset} {null_c}{first}{reset}"
+                );
             } else {
                 let _ = writeln!(out, "{key_c}{hdr}{reset} {dim}│{reset} {first}");
             }
@@ -471,10 +488,8 @@ fn write_delimited_field(out: &mut String, field: &str, sep: char) {
         }
         return;
     }
-    let needs_quote = field.contains(sep)
-        || field.contains('"')
-        || field.contains('\n')
-        || field.contains('\r');
+    let needs_quote =
+        field.contains(sep) || field.contains('"') || field.contains('\n') || field.contains('\r');
     if !needs_quote {
         out.push_str(field);
         return;

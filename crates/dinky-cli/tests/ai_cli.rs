@@ -1,0 +1,539 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dinkydb::{Database, DinkyConfig, NamedProfile};
+use dinkydb_server::{DinkySqlServer, SqlServerConfig};
+
+fn dinky_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_dinky")
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("dinky-ai-it-{tag}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn inspect_check_analyze_wal_diff_bench_exec_ai_and_conflicts() {
+    let dir = temp_dir("core");
+    let db_a = dir.join("a.dinky");
+    let db_b = dir.join("b.dinky");
+    let db_empty = dir.join("empty.dinky");
+
+    // Seed empty DB.
+    {
+        let db =
+            Database::open(&db_empty, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    // Seed db_a and db_b with multiple tables and rows (including tabs/newlines/ANSI/NULL).
+    {
+        let db = Database::open(&db_a, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
+        let qe = db.query_engine();
+        qe.execute_sql("CREATE TABLE alpha (id INT PRIMARY KEY, body TEXT);")
+            .unwrap();
+        qe.execute_sql("CREATE TABLE beta (id INT PRIMARY KEY, val INT);")
+            .unwrap();
+        qe.execute_sql("CREATE TABLE gamma (id INT PRIMARY KEY, val INT);")
+            .unwrap();
+        qe.execute_sql(
+            "INSERT INTO alpha VALUES (1, 'hello\tworld\nline2'), (2, NULL), (3, 'ok');",
+        )
+        .unwrap();
+        qe.execute_sql("INSERT INTO beta VALUES (1, 10), (2, 20);")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+    {
+        let db = Database::open(&db_b, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
+        let qe = db.query_engine();
+        qe.execute_sql("CREATE TABLE alpha (id INT PRIMARY KEY, body TEXT);")
+            .unwrap();
+        qe.execute_sql("CREATE TABLE beta (id INT PRIMARY KEY, val INT);")
+            .unwrap();
+        qe.execute_sql("CREATE TABLE gamma (id INT PRIMARY KEY, val INT);")
+            .unwrap();
+        qe.execute_sql(
+            "INSERT INTO alpha VALUES (1, 'hello\tworld\nline2'), (2, 'changed'), (4, 'added');",
+        )
+        .unwrap();
+        qe.execute_sql("INSERT INTO beta VALUES (1, 10), (2, 20);")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    // 1. `dinky inspect --ai` on empty DB => affirmative 1-line receipt.
+    let out = Command::new(dinky_bin())
+        .args(["inspect", db_empty.to_str().unwrap(), "--ai"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=inspect "));
+    assert!(stdout.contains("tables=0"));
+    assert_eq!(stdout.lines().count(), 1);
+
+    // 2. `dinky inspect --ai --deep --top 2` => `#tables[2/4]` (includes `_dinky_catalog`) + `> omitted=2`.
+    let out = Command::new(dinky_bin())
+        .args([
+            "inspect",
+            db_a.to_str().unwrap(),
+            "--deep",
+            "--ai",
+            "--top",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=inspect "), "stdout={stdout}");
+    assert!(stdout.contains("deep=true"), "stdout={stdout}");
+    assert!(
+        stdout.contains("#tables[2/4]\tname\tcols\trows\tkey_kib\tval_kib"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("> omitted=2 next=\"--top 4\""),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains('\x1b'));
+
+    // 3. Mutual exclusion `--ai --json` => `!err dinky:` on stderr & failure.
+    let out = Command::new(dinky_bin())
+        .args(["inspect", db_a.to_str().unwrap(), "--ai", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.starts_with("!err dinky: "), "stderr={stderr}");
+
+    // 4. `dinky check --ai` clean DB => 1-line receipt with `ok=true`.
+    let out = Command::new(dinky_bin())
+        .args(["check", db_a.to_str().unwrap(), "--ai"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=check "));
+    assert!(stdout.contains("ok=true"));
+    assert!(stdout.contains("corrupt=0"));
+    assert_eq!(stdout.lines().count(), 1);
+
+    // 5. `dinky analyze --ai` => 1-line receipt.
+    let out = Command::new(dinky_bin())
+        .args(["analyze", db_a.to_str().unwrap(), "alpha", "--ai"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=analyze ok=true "));
+    assert!(stdout.contains("table=alpha"));
+
+    // 6. `dinky wal inspect --ai` & `dinky wal checkpoint --ai`.
+    let out = Command::new(dinky_bin())
+        .args(["wal", "inspect", db_a.to_str().unwrap(), "--ai"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=wal sub=inspect "));
+
+    let out = Command::new(dinky_bin())
+        .args(["wal", "checkpoint", db_a.to_str().unwrap(), "--ai"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=wal sub=checkpoint ok=true "));
+
+    // 7. `dinky diff --ai --top 2` => exit 2, `#tables[2/5]` (includes `_dinky_catalog` + `_dinky_stats`), `> omitted=3`.
+    let out = Command::new(dinky_bin())
+        .args([
+            "diff",
+            db_a.to_str().unwrap(),
+            db_b.to_str().unwrap(),
+            "--ai",
+            "--top",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with("@dinky cmd=diff identical=false tables=5 "),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout
+            .contains("#tables[2/5]\ttable\tstatus\tins\tupd\tdel\tskipped\tleft_root\tright_root"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("> omitted=3 next=\"--top 5\""),
+        "stdout={stdout}"
+    );
+
+    // 8. `dinky bench --ai --rows 50 --reads 20`.
+    let out = Command::new(dinky_bin())
+        .args(["bench", "--rows", "50", "--reads", "20", "--ai"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=bench "));
+    assert!(stdout.contains("#bench[3/3]\top\tcount\tms\trate_per_s\tp50_us\tp95_us\tp99_us"));
+    assert!(stdout.contains("\ninsert\t50\t"));
+    assert!(stdout.contains("\npoint_read\t20\t"));
+
+    // 9. `dinky exec --ai` (capped, uncapped, 0-row, sanitization, SQL error).
+    let out = Command::new(dinky_bin())
+        .args([
+            "exec",
+            db_a.to_str().unwrap(),
+            "SELECT id, body FROM alpha ORDER BY id;",
+            "--ai",
+            "--top",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines[0].starts_with("@dinky cmd=exec rows=3 cols=2 ms="));
+    assert_eq!(lines[1], "#rows[2/3]\tid\tbody");
+    assert_eq!(lines[2], "1\thello world line2");
+    assert_eq!(lines[3], "2\t-");
+    assert_eq!(lines[4], "> omitted=1 next=\"--top 3\"");
+
+    let out_zero = Command::new(dinky_bin())
+        .args([
+            "exec",
+            db_a.to_str().unwrap(),
+            "SELECT id, body FROM alpha WHERE id = 999;",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_zero.status.success());
+    let stdout = String::from_utf8(out_zero.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=exec rows=0 cols=2 ms="));
+    assert_eq!(stdout.lines().count(), 1);
+
+    let out_err = Command::new(dinky_bin())
+        .args([
+            "exec",
+            db_a.to_str().unwrap(),
+            "SELECT FROM BROKEN;",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_err.status.success());
+    let stderr = String::from_utf8(out_err.stderr).unwrap();
+    assert!(stderr.starts_with("!err dinky: "), "stderr={stderr}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kb_ai_commands_emit_tsv_zero_hit_omission_and_reject_json() {
+    let dir = temp_dir("kb");
+    let src = dir.join("docs");
+    fs::create_dir_all(src.join("sec")).unwrap();
+    fs::create_dir_all(src.join("db")).unwrap();
+
+    fs::write(
+        src.join("sec/tpm.md"),
+        "---\ntitle: \"TPM Sealing\"\ncategory: security\ntags: [tpm, kms]\nverified_at: 2026-12-28\nfreshness_days: 90\nsummary: \"Seal keys safely.\"\nrefs:\n  - missing_doc.md\n---\n\n## Overview\nTPM notes.\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("db/old.md"),
+        "---\ntitle: \"Old Storage\"\ncategory: databases\ntags: [btree, kms]\nverified_at: 2020-01-01\nfreshness_days: 30\n---\n\n## Notes\nOld doc.\n",
+    )
+    .unwrap();
+    let idx = dir.join("kb.dinky");
+
+    // `kb index --ai`
+    let out = Command::new(dinky_bin())
+        .args([
+            "kb",
+            "--source",
+            src.to_str().unwrap(),
+            "--index",
+            idx.to_str().unwrap(),
+            "--ai",
+            "index",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=kb sub=index docs=2 "));
+
+    // `kb status --ai`
+    let out = Command::new(dinky_bin())
+        .args([
+            "kb",
+            "--source",
+            src.to_str().unwrap(),
+            "--index",
+            idx.to_str().unwrap(),
+            "status",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=kb sub=status mode=dinkydb "));
+    assert!(stdout.contains("#sources[1/1]\tpath"));
+
+    // `kb tags --ai --top 1`
+    let out = Command::new(dinky_bin())
+        .args([
+            "kb",
+            "--index",
+            idx.to_str().unwrap(),
+            "tags",
+            "--ai",
+            "--top",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=kb sub=tags categories=2 tags=3"));
+    assert!(stdout.contains("#categories[1/2]\tcategory\tdocs"));
+    assert!(stdout.contains("#tags[1/3]\ttag\tdocs"));
+    assert!(stdout.contains("> omitted=2 next=\"--top 3\""));
+
+    // `kb search --ai` (hits + 0 hits)
+    let out = Command::new(dinky_bin())
+        .args([
+            "kb",
+            "--index",
+            idx.to_str().unwrap(),
+            "search",
+            "--ai",
+            "--top",
+            "1",
+            "kms",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=kb sub=search query=kms hits=2"));
+    assert!(stdout.contains("#hits[1/2]\tscore\tid\tfreshness\ttok\tcat\ttags\ttitle\tsummary"));
+    assert!(stdout.contains("> omitted=1 next=\"--top 2\""));
+
+    let out_zero = Command::new(dinky_bin())
+        .args([
+            "kb",
+            "--index",
+            idx.to_str().unwrap(),
+            "search",
+            "--ai",
+            "nonexistentxyz",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_zero.status.success());
+    let stdout = String::from_utf8(out_zero.stdout).unwrap();
+    assert_eq!(
+        stdout.trim(),
+        "@dinky cmd=kb sub=search query=nonexistentxyz hits=0"
+    );
+
+    // `kb stale --ai`
+    let out = Command::new(dinky_bin())
+        .args(["kb", "--index", idx.to_str().unwrap(), "stale", "--ai"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=kb sub=stale total_docs=2 stale=1"));
+    assert!(stdout.contains("#stale[1/1]\tid\tfreshness\tcat\ttitle"));
+
+    // `kb refs --ai`
+    let out = Command::new(dinky_bin())
+        .args([
+            "kb",
+            "--index",
+            idx.to_str().unwrap(),
+            "refs",
+            "sec/tpm",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=kb sub=refs id=sec/tpm refs=1 missing=1"));
+    assert!(stdout.contains("#refs[1/1]\tstatus\tpath\nmissing\tmissing_doc.md"));
+
+    // `kb --ai --json` rejected cleanly.
+    let out = Command::new(dinky_bin())
+        .args([
+            "kb",
+            "--index",
+            idx.to_str().unwrap(),
+            "--ai",
+            "--json",
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.starts_with("!err dinky: "), "stderr={stderr}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn top_and_admin_ai_work_against_live_server_without_hanging() {
+    let dir = temp_dir("srv");
+    for name in ["alpha", "beta"] {
+        let p = dir.join(format!("{name}.dinky"));
+        let db = Database::open(&p, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
+        let qe = db.query_engine();
+        qe.execute_sql("CREATE TABLE kv (id INT PRIMARY KEY, v TEXT);")
+            .unwrap();
+        qe.execute_sql("INSERT INTO kv VALUES (1, 'one');").unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    let mut cfg = SqlServerConfig::tcp(
+        dir.clone(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    );
+    cfg.enable_legacy_sql_wire = false;
+    cfg.rpc_unix_socket = None;
+    cfg.rpc_tcp_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let srv = DinkySqlServer::start(cfg).expect("start ephemeral DNKY server");
+    let rpc_addr = srv.rpc_tcp_addr().expect("rpc tcp addr");
+    let port_str = rpc_addr.port().to_string();
+
+    // `dinky top --ai --top 1` must auto-imply `--once` and exit immediately!
+    let out = Command::new(dinky_bin())
+        .args([
+            "top",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "--ai",
+            "--top",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=top "));
+    assert!(stdout.contains("sample=none"));
+    assert!(stdout.contains("#databases[1/2]\tname\topen\ttables\tfile_kib\twal_kib\tepoch"));
+    assert!(stdout.contains("> omitted=1 next=\"--top 2\""));
+
+    // `dinky admin --ai` subcommands: ping, status, databases, stats, checkpoint, analyze, vacuum
+    for sub in ["ping", "status"] {
+        let out = Command::new(dinky_bin())
+            .args(["admin", "-h", "127.0.0.1", "-P", &port_str, "--ai", sub])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sub={sub} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.starts_with(&format!("@dinky cmd=admin sub={sub} ")));
+    }
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "admin",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "--ai",
+            "--top",
+            "1",
+            "databases",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("@dinky cmd=admin sub=databases count=2"));
+    assert!(stdout.contains("#databases[1/2]\tname\topen\ttables\tfile_kib\twal_kib\tepoch"));
+    assert!(stdout.contains("> omitted=1 next=\"--top 2\""));
+
+    for sub in ["stats", "checkpoint", "analyze", "vacuum"] {
+        let out = Command::new(dinky_bin())
+            .args([
+                "admin",
+                "-h",
+                "127.0.0.1",
+                "-P",
+                &port_str,
+                "-D",
+                "alpha",
+                "--ai",
+                sub,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sub={sub} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.starts_with(&format!("@dinky cmd=admin sub={sub} ")));
+    }
+
+    // `dinky admin --ai --json` rejected cleanly.
+    let out = Command::new(dinky_bin())
+        .args([
+            "admin",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "--ai",
+            "--json",
+            "ping",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.starts_with("!err dinky: "));
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&dir);
+}

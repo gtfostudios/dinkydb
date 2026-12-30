@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use dinky_shell::{
+    ai::{format_ai_err, DEFAULT_AI_TOP},
     default_history_path, load_history_file, parse_host_port, save_history_file, ClientConfig,
     ConnectTarget, OutputFormat, ShellBackend, ShellOptions, ShellSession, DEFAULT_RPC_PORT,
 };
@@ -35,17 +36,17 @@ Connection:\n  \
 Execution & Formatting:\n  \
   -e, --execute <SQL>           Run SQL/meta command non-interactively and exit\n  \
   -f, --script <FILE.sql>       Run SQL script file non-interactively and exit\n  \
-      --format <MODE>           box|ascii|expanded|csv|tsv|json|ndjson\n  \
+      --format <MODE>           box|ascii|expanded|csv|tsv|json|ndjson|ai\n  \
+      --ai                      Alias for --format ai (compact agent TSV output)\n  \
+      --top <N>                 Max rows shown in --ai mode (default: 25, 0 = all)\n  \
       --no-color                Disable ANSI colors (also honors NO_COLOR)\n  \
       --no-timing               Hide per-query timing footer\n  \
-  -V, --version                 Print version and detected CPU SIMD tier"
-        ,
+  -V, --version                 Print version and detected CPU SIMD tier",
         env!("CARGO_PKG_VERSION"),
         dinkydb_hw::cpu_caps(),
     );
 }
 
-#[derive(Default)]
 struct CliArgs {
     profile: Option<String>,
     config_path: Option<PathBuf>,
@@ -59,14 +60,58 @@ struct CliArgs {
     execute: Option<String>,
     script: Option<PathBuf>,
     format: Option<OutputFormat>,
+    ai_flag: bool,
+    top: usize,
     no_color: bool,
     no_timing: bool,
     show_help: bool,
     show_version: bool,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    let args: Vec<String> = env::args().skip(1).collect();
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            config_path: None,
+            host: None,
+            port: None,
+            socket: None,
+            local_file: None,
+            database: None,
+            password: None,
+            password_file: None,
+            execute: None,
+            script: None,
+            format: None,
+            ai_flag: false,
+            top: DEFAULT_AI_TOP,
+            no_color: false,
+            no_timing: false,
+            show_help: false,
+            show_version: false,
+        }
+    }
+}
+
+fn raw_args_want_ai(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--ai" {
+            return true;
+        }
+        if args[i] == "--format"
+            && args
+                .get(i + 1)
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ai"))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_args_slice(args: &[String]) -> Result<CliArgs, String> {
     let mut out = CliArgs::default();
     let mut i = 0usize;
     while i < args.len() {
@@ -141,9 +186,22 @@ fn parse_args() -> Result<CliArgs, String> {
                 let val = args.get(i + 1).ok_or("--format requires a mode")?;
                 out.format = Some(OutputFormat::parse(val).ok_or_else(|| {
                     format!(
-                        "unknown --format '{val}' (expected box|ascii|expanded|csv|tsv|json|ndjson)"
+                        "unknown --format '{val}' (expected box|ascii|expanded|csv|tsv|json|ndjson|ai)"
                     )
                 })?);
+                i += 2;
+            }
+            "--ai" => {
+                out.ai_flag = true;
+                i += 1;
+            }
+            "--top" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or("--top requires a non-negative integer (0 = all)")?;
+                out.top = val.parse::<usize>().map_err(|_| {
+                    format!("invalid --top '{val}' (expected non-negative integer)")
+                })?;
                 i += 2;
             }
             "--no-color" => {
@@ -169,14 +227,35 @@ fn parse_args() -> Result<CliArgs, String> {
             other => return Err(format!("unknown option '{other}' (try --help)")),
         }
     }
+    if out.ai_flag {
+        if let Some(fmt) = out.format {
+            if fmt != OutputFormat::Ai {
+                return Err(format!(
+                    "--ai cannot be combined with --format {}",
+                    fmt.as_str()
+                ));
+            }
+        }
+        out.format = Some(OutputFormat::Ai);
+    }
     Ok(out)
 }
 
+fn emit_err(ai_mode: bool, prefix: &str, msg: &str) {
+    if ai_mode {
+        eprintln!("{}", format_ai_err("dinky-client", msg, None));
+    } else {
+        eprintln!("{prefix}: {msg}");
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = match parse_args() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let wants_ai = raw_args_want_ai(&raw_args);
+    let cli = match parse_args_slice(&raw_args) {
         Ok(c) => c,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            emit_err(wants_ai, "error", &msg);
             return ExitCode::FAILURE;
         }
     };
@@ -197,7 +276,7 @@ fn main() -> ExitCode {
     let (cfg, _src) = match ClientConfig::load(cli.config_path.as_deref()) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("config error: {e}");
+            emit_err(wants_ai, "config error", &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -205,13 +284,39 @@ fn main() -> ExitCode {
         match cfg.profiles.get(name) {
             Some(p) => Some(p.clone()),
             None => {
-                eprintln!("error: unknown profile '@{name}' in client config");
+                emit_err(
+                    wants_ai,
+                    "error",
+                    &format!("unknown profile '@{name}' in client config"),
+                );
                 return ExitCode::FAILURE;
             }
         }
     } else {
         None
     };
+
+    let stdin_tty = io::stdin().is_terminal();
+    let stdout_tty = io::stdout().is_terminal();
+    let batch_mode = cli.execute.is_some() || cli.script.is_some() || !stdin_tty;
+
+    let default_fmt = cli
+        .format
+        .or_else(|| {
+            prof.as_ref()
+                .and_then(|p| p.format.as_deref())
+                .and_then(OutputFormat::parse)
+        })
+        .or_else(|| {
+            if !stdout_tty && batch_mode {
+                Some(OutputFormat::Tsv)
+            } else {
+                OutputFormat::parse(&cfg.format)
+            }
+        })
+        .unwrap_or(OutputFormat::Box);
+
+    let ai_mode = default_fmt == OutputFormat::Ai;
 
     let host = cli
         .host
@@ -236,10 +341,11 @@ fn main() -> ExitCode {
         .password_file
         .or_else(|| prof.as_ref().and_then(|p| p.password_file.clone()))
         .or_else(|| cfg.password_file.clone());
-    let password = match ClientConfig::resolve_password(cli.password.as_deref(), pw_file.as_deref()) {
+    let password = match ClientConfig::resolve_password(cli.password.as_deref(), pw_file.as_deref())
+    {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("auth config error: {e}");
+            emit_err(ai_mode, "auth config error", &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -298,33 +404,14 @@ fn main() -> ExitCode {
     let backend = match backend {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("connection failed: {e}");
+            emit_err(ai_mode, "connection failed", &e.to_string());
             return ExitCode::FAILURE;
         }
     };
 
-    let stdin_tty = io::stdin().is_terminal();
-    let stdout_tty = io::stdout().is_terminal();
-    let batch_mode = cli.execute.is_some() || cli.script.is_some() || !stdin_tty;
-
-    let default_fmt = cli
-        .format
-        .or_else(|| {
-            prof.as_ref()
-                .and_then(|p| p.format.as_deref())
-                .and_then(OutputFormat::parse)
-        })
-        .or_else(|| {
-            if !stdout_tty && batch_mode {
-                Some(OutputFormat::Tsv)
-            } else {
-                OutputFormat::parse(&cfg.format)
-            }
-        })
-        .unwrap_or(OutputFormat::Box);
-
     let no_color_env = env::var_os("NO_COLOR").is_some();
-    let use_color = cfg.color && !cli.no_color && !no_color_env && stdout_tty && !batch_mode;
+    let use_color =
+        cfg.color && !cli.no_color && !no_color_env && stdout_tty && !batch_mode && !ai_mode;
 
     // 3. Batch / piped / `-e` / `-f` execution mode (clean machine-friendly stdout).
     if batch_mode {
@@ -333,28 +420,33 @@ fn main() -> ExitCode {
             ShellOptions {
                 format: default_fmt,
                 use_color,
-                unicode_box: stdout_tty,
-                show_timing: cfg.timing && !cli.no_timing && stdout_tty,
+                unicode_box: stdout_tty && !ai_mode,
+                show_timing: cfg.timing && !cli.no_timing && stdout_tty && !ai_mode,
                 term_cols: tty::query_terminal_size().map(|(c, _)| c).unwrap_or(120),
                 term_rows: tty::query_terminal_size().map(|(_, r)| r).unwrap_or(40),
                 allow_file_io: true,
                 history_max_entries: 0,
             },
-        );
+        )
+        .with_ai_top(cli.top);
         let script = if let Some(sql) = cli.execute {
             sql
         } else if let Some(path) = cli.script {
             match std::fs::read_to_string(&path) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("failed to read script '{}': {e}", path.display());
+                    emit_err(
+                        ai_mode,
+                        "error",
+                        &format!("failed to read script '{}': {e}", path.display()),
+                    );
                     return ExitCode::FAILURE;
                 }
             }
         } else {
             let mut buf = String::new();
             if let Err(e) = io::stdin().read_to_string(&mut buf) {
-                eprintln!("failed to read stdin: {e}");
+                emit_err(ai_mode, "error", &format!("failed to read stdin: {e}"));
                 return ExitCode::FAILURE;
             }
             buf
@@ -367,7 +459,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("ERROR: {e}");
+                emit_err(ai_mode, "ERROR", &e.to_string());
                 ExitCode::FAILURE
             }
         };
@@ -377,7 +469,11 @@ fn main() -> ExitCode {
     let raw_guard = match tty::RawTerminalGuard::enter() {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("failed to initialize terminal raw mode: {e}");
+            emit_err(
+                ai_mode,
+                "error",
+                &format!("failed to initialize terminal raw mode: {e}"),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -393,13 +489,14 @@ fn main() -> ExitCode {
             format: effective_fmt,
             use_color: use_color && caps.supports_ansi,
             unicode_box: caps.supports_utf8,
-            show_timing: cfg.timing && !cli.no_timing,
+            show_timing: cfg.timing && !cli.no_timing && !ai_mode,
             term_cols: caps.cols,
             term_rows: caps.rows,
             allow_file_io: true,
             history_max_entries: cfg.history_max_entries,
         },
-    );
+    )
+    .with_ai_top(cli.top);
 
     let history_path = default_history_path();
     if let Some(ref hp) = history_path {
@@ -439,4 +536,49 @@ fn main() -> ExitCode {
         let _ = save_history_file(hp, shell.history(), cfg.history_max_entries);
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn ai_alias_and_format_ai_and_top_parse() {
+        let a = parse_args_slice(&vec_s(&["--ai", "--top", "10", "-e", "SELECT 1;"])).unwrap();
+        assert_eq!(a.format, Some(OutputFormat::Ai));
+        assert_eq!(a.top, 10);
+
+        let b = parse_args_slice(&vec_s(&["--format", "ai", "--top", "0"])).unwrap();
+        assert_eq!(b.format, Some(OutputFormat::Ai));
+        assert_eq!(b.top, 0);
+
+        // Redundant `--ai --format ai` is accepted cleanly.
+        let c = parse_args_slice(&vec_s(&["--ai", "--format", "ai"])).unwrap();
+        assert_eq!(c.format, Some(OutputFormat::Ai));
+        assert_eq!(c.top, DEFAULT_AI_TOP);
+    }
+
+    #[test]
+    fn ai_conflicts_with_non_ai_format() {
+        let err = parse_args_slice(&vec_s(&["--ai", "--format", "json"]))
+            .err()
+            .unwrap();
+        assert!(err.contains("--ai cannot be combined with --format json"));
+
+        let err2 = parse_args_slice(&vec_s(&["--format", "tsv", "--ai"]))
+            .err()
+            .unwrap();
+        assert!(err2.contains("--ai cannot be combined with --format tsv"));
+    }
+
+    #[test]
+    fn raw_args_want_ai_detects_both_forms() {
+        assert!(raw_args_want_ai(&vec_s(&["--ai", "--format", "json"])));
+        assert!(raw_args_want_ai(&vec_s(&["--format", "ai", "--bad"])));
+        assert!(!raw_args_want_ai(&vec_s(&["--format", "json"])));
+    }
 }

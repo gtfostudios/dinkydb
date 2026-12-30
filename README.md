@@ -47,3 +47,16 @@ Embedded databases shouldn't force a painful choice between single-writer OLTP l
 | `dinky-client` | `#![deny(unsafe_code)]` *(isolated audited `unsafe` only in `tty.rs`)* | Cross-platform interactive SQL terminal client (Linux, Windows, macOS, piped/CI batch mode) |
 | `dinky-cli` | `#![forbid(unsafe_code)]` | `dinky` suite CLI (`about`, `init`, `inspect`, `exec`, `admin`, `check`, `backup`, `dump`, `restore`, `vacuum`, `analyze`, `kms`, `wal`, `diff`, `top`, `bench`, `completions`, `kb`, `convert`, `serve`, `serve-rpc`) |
 | `dinkydb-bench` | `#![forbid(unsafe_code)]` | Reproducible benchmark harnesses (`phase0-baseline`, `v01-head-to-head`, `v02-htap-bench`, `v03-suite-bench`, `ram-cpu-bench`, `server-fleet-bench`) |
+
+## Agent-Readable Output (`--ai`)
+
+Both `dinky` and `dinky-client` support compact agent-readable output (`--ai` and `--top <N>`, default `25`, `0` for all) alongside default human formatting and `--json`. Output follows a strict 4-prefix wire grammar: `@<tool>` summary scalars with explicit units, schema-once `#section[shown/total]` TSV tables, single-line sanitized cells (`-` for empty or NULL, 60/40 middle truncation, zero ANSI), `> omitted=N next="..."` truncation receipts when clipped, and `!err <tool>:` single-line stderr errors.
+
+- **`dinky`**: Supported on `inspect`, `check`, `analyze`, `wal` (`inspect`, `checkpoint`), `diff`, `top` (implies `--once` so agents never hang on live TUI), `bench`, `admin` (`ping`, `status`, `databases`, `stats`, `checkpoint`, `vacuum`, `analyze`), `kb` (`index`, `search`, `tags`, `stale`, `status`, `refs`, `peek`), and `exec`. Passing `--ai` together with `--json` is rejected with `!err dinky:`.
+- **`dinky-client`**: Supported via `--format ai` or the `--ai` alias with `--top <N>` for non-interactive `-e`, `-f`, and piped SQL or meta-command execution. Existing `box`, `ascii`, `expanded`, `csv`, `tsv`, `json`, and `ndjson` modes remain unchanged.
+
+```bash
+dinky inspect app.dinky --deep --ai --top 10
+dinky exec app.dinky "SELECT id, name FROM users ORDER BY id;" --ai --top 25
+dinky-client --file app.dinky --ai --top 10 -e "SELECT * FROM users;"
+```

@@ -10,6 +10,7 @@
 //!   with `allow_file_io = false` so DinkyDB tabs work identically to SSH tabs.
 //! - `dinky-client` wraps [`ShellSession`] with native Linux/Windows/macOS raw TTY + piped batch mode.
 
+pub mod ai;
 pub mod config;
 pub mod format;
 pub mod session;
@@ -306,7 +307,9 @@ impl ShellBackend {
                 let mut uniq_cols: Vec<String> = Vec::new();
                 for c in &ct.constraints {
                     match c {
-                        TableConstraint::PrimaryKey { columns, .. } => pk_cols.extend(columns.iter().cloned()),
+                        TableConstraint::PrimaryKey { columns, .. } => {
+                            pk_cols.extend(columns.iter().cloned())
+                        }
                         TableConstraint::Unique { columns, .. } if columns.len() == 1 => {
                             uniq_cols.push(columns[0].clone());
                         }
@@ -534,7 +537,11 @@ pub fn load_history_file(path: &Path, max_entries: usize) -> Vec<String> {
 }
 
 /// Persists scrubbed command history atomically using `gtfo-sec` (secrets redacted, symlink-safe).
-pub fn save_history_file(path: &Path, entries: &[String], max_entries: usize) -> Result<(), ShellError> {
+pub fn save_history_file(
+    path: &Path,
+    entries: &[String],
+    max_entries: usize,
+) -> Result<(), ShellError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;

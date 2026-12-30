@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -14,11 +15,12 @@ use dinkydb::{
     ChunkStore, Database, DinkyConfig, ExecResult, IsolationMode, NamedProfile, ProllyTree,
 };
 use dinkydb_core::wal::recover_wal_bytes;
-use dinkydb_sync::DiffOp;
 use dinkydb_hw::cpu_caps;
 use dinkydb_math::stats::Log2Histogram;
+use dinkydb_sync::DiffOp;
 use serde::Serialize;
 
+use crate::ai;
 use crate::ops::{encode_hex, read_password_file, sibling_wal_path, RemoteConnArgs};
 
 // ============================================================================
@@ -26,33 +28,72 @@ use crate::ops::{encode_hex, read_password_file, sibling_wal_path, RemoteConnArg
 // ============================================================================
 
 pub fn run_wal(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky wal <inspect|checkpoint> <path.dinky> [--json]";
-    let Some(sub) = args.first().map(String::as_str) else {
-        eprintln!("{usage}");
-        return ExitCode::FAILURE;
-    };
+    let usage = "usage: dinky wal <inspect|checkpoint> <path.dinky> [--json | --ai]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
+    let mut sub: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut json_out = false;
-    for a in &args[1..] {
-        match a.as_str() {
-            "--json" => json_out = true,
+    let mut ai_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                if let Err(msg) = ai::parse_top_arg(args.get(i + 1)) {
+                    if wants_ai {
+                        ai::print_err(&msg, None);
+                    } else {
+                        eprintln!("error: {msg}");
+                    }
+                    return ExitCode::FAILURE;
+                }
+                i += 2;
+            }
             "-h" | "--help" => {
                 println!("{usage}");
                 return ExitCode::SUCCESS;
             }
-            s if !s.starts_with('-') && db_path.is_none() => db_path = Some(PathBuf::from(s)),
+            s if !s.starts_with('-') && sub.is_none() => {
+                sub = Some(s.to_string());
+                i += 1;
+            }
+            s if !s.starts_with('-') && db_path.is_none() => {
+                db_path = Some(PathBuf::from(s));
+                i += 1;
+            }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), Some(usage));
+                } else {
+                    eprintln!("error: unexpected argument '{other}'\n{usage}");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
-    let Some(path) = db_path else {
-        eprintln!("{usage}");
+
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
+    let (Some(sub_str), Some(path)) = (sub.as_deref(), db_path) else {
+        if ai_out {
+            ai::print_err("missing wal subcommand or <path.dinky>", Some(usage));
+        } else {
+            eprintln!("{usage}");
+        }
         return ExitCode::FAILURE;
     };
 
-    match sub {
+    match sub_str {
         "inspect" => {
             let wal_path = if path
                 .extension()
@@ -64,7 +105,12 @@ pub fn run_wal(args: &[String]) -> ExitCode {
                 sibling_wal_path(&path)
             };
             if !wal_path.is_file() {
-                if json_out {
+                if ai_out {
+                    println!(
+                        "@dinky cmd=wal sub=inspect path={} exists=false size_kib=0.0 batches=0 ops=0 max_lsn=0 torn_b=0",
+                        ai::sanitize_ai_path_scalar(&wal_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP)
+                    );
+                } else if json_out {
                     println!(
                         "{}",
                         serde_json::json!({ "wal_path": wal_path, "exists": false, "bytes": 0 })
@@ -77,13 +123,29 @@ pub fn run_wal(args: &[String]) -> ExitCode {
             let raw = match fs::read(&wal_path) {
                 Ok(b) => b,
                 Err(e) => {
-                    eprintln!("wal inspect error: {e}");
+                    if ai_out {
+                        ai::print_err(&format!("wal inspect error: {e}"), None);
+                    } else {
+                        eprintln!("wal inspect error: {e}");
+                    }
                     return ExitCode::FAILURE;
                 }
             };
             let rec = recover_wal_bytes(&raw);
             let total_ops: usize = rec.batches.iter().map(|b| b.ops.len()).sum();
-            if json_out {
+            if ai_out {
+                println!(
+                    "@dinky cmd=wal sub=inspect path={} exists=true size_kib={} batches={} ops={} max_lsn={} max_ts={} valid_b={} torn_b={}",
+                    ai::sanitize_ai_path_scalar(&wal_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                    ai::format_kib_1(raw.len() as u64),
+                    rec.batches.len(),
+                    total_ops,
+                    rec.max_lsn,
+                    rec.max_commit_ts,
+                    rec.valid_end_offset,
+                    rec.truncated_tail_bytes,
+                );
+            } else if json_out {
                 println!(
                     "{}",
                     serde_json::json!({
@@ -101,7 +163,10 @@ pub fn run_wal(args: &[String]) -> ExitCode {
             } else {
                 println!("wal_path:             {}", wal_path.display());
                 println!("bytes:                {}", raw.len());
-                println!("batches:              {} ({total_ops} ops)", rec.batches.len());
+                println!(
+                    "batches:              {} ({total_ops} ops)",
+                    rec.batches.len()
+                );
                 println!("max_lsn:              {}", rec.max_lsn);
                 println!("max_commit_ts:        {}", rec.max_commit_ts);
                 println!("valid_end_offset:     {}", rec.valid_end_offset);
@@ -118,7 +183,11 @@ pub fn run_wal(args: &[String]) -> ExitCode {
             let db = match Database::open(&path, DinkyConfig::for_profile(NamedProfile::HtapFast)) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("wal checkpoint error: {e}");
+                    if ai_out {
+                        ai::print_err(&format!("wal checkpoint error: {e}"), None);
+                    } else {
+                        eprintln!("wal checkpoint error: {e}");
+                    }
                     return ExitCode::FAILURE;
                 }
             };
@@ -128,7 +197,15 @@ pub fn run_wal(args: &[String]) -> ExitCode {
                         .map(|m| m.len())
                         .unwrap_or(0);
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    if json_out {
+                    if ai_out {
+                        println!(
+                            "@dinky cmd=wal sub=checkpoint ok=true file={} flushed_pages={} wal_kib={} ms={}",
+                            ai::sanitize_ai_path_scalar(&path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                            flushed,
+                            ai::format_kib_1(wal_after),
+                            ai::format_f64_2(ms)
+                        );
+                    } else if json_out {
                         println!(
                             "{}",
                             serde_json::json!({
@@ -147,13 +224,21 @@ pub fn run_wal(args: &[String]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("wal checkpoint error: {e}");
+                    if ai_out {
+                        ai::print_err(&format!("wal checkpoint error: {e}"), None);
+                    } else {
+                        eprintln!("wal checkpoint error: {e}");
+                    }
                     ExitCode::FAILURE
                 }
             }
         }
         other => {
-            eprintln!("error: unknown wal subcommand '{other}'\n{usage}");
+            if ai_out {
+                ai::print_err(&format!("unknown wal subcommand '{other}'"), Some(usage));
+            } else {
+                eprintln!("error: unknown wal subcommand '{other}'\n{usage}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -177,18 +262,26 @@ pub struct TableDiffSummary {
 }
 
 pub fn run_diff(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky diff <left.dinky> <right.dinky> [--table <NAME>] [--json]";
+    let usage =
+        "usage: dinky diff <left.dinky> <right.dinky> [--table <NAME>] [--json | --ai] [--top <N>]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let mut left_arg: Option<PathBuf> = None;
     let mut right_arg: Option<PathBuf> = None;
     let mut table_filter: Option<String> = None;
     let mut json_out = false;
+    let mut ai_out = false;
+    let mut top = ai::DEFAULT_TOP;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-t" | "--table" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --table requires a name");
+                    if wants_ai {
+                        ai::print_err("--table requires a name", None);
+                    } else {
+                        eprintln!("error: --table requires a name");
+                    }
                     return ExitCode::FAILURE;
                 };
                 table_filter = Some(v.clone());
@@ -197,6 +290,24 @@ pub fn run_diff(args: &[String]) -> ExitCode {
             "--json" => {
                 json_out = true;
                 i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                match ai::parse_top_arg(args.get(i + 1)) {
+                    Ok(n) => top = n,
+                    Err(msg) => {
+                        if wants_ai {
+                            ai::print_err(&msg, None);
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
             }
             "-h" | "--help" => {
                 println!("{usage}");
@@ -211,14 +322,26 @@ pub fn run_diff(args: &[String]) -> ExitCode {
                 i += 1;
             }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), Some(usage));
+                } else {
+                    eprintln!("error: unexpected argument '{other}'\n{usage}");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let (Some(left_p), Some(right_p)) = (left_arg, right_arg) else {
-        eprintln!("{usage}");
+        if ai_out {
+            ai::print_err("missing <left.dinky> or <right.dinky>", Some(usage));
+        } else {
+            eprintln!("{usage}");
+        }
         return ExitCode::FAILURE;
     };
 
@@ -226,7 +349,11 @@ pub fn run_diff(args: &[String]) -> ExitCode {
     let summaries = match diff_databases(&left_p, &right_p, table_filter.as_deref()) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("diff error: {e}");
+            if ai_out {
+                ai::print_err(&format!("diff error: {e}"), None);
+            } else {
+                eprintln!("diff error: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -234,7 +361,50 @@ pub fn run_diff(args: &[String]) -> ExitCode {
     let any_diff = summaries.iter().any(|s| s.status != "equal");
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    if json_out {
+    if ai_out {
+        let total = summaries.len();
+        let changed = summaries.iter().filter(|s| s.status != "equal").count();
+        let tot_ins: usize = summaries.iter().map(|s| s.inserts).sum();
+        let tot_upd: usize = summaries.iter().map(|s| s.updates).sum();
+        let tot_del: usize = summaries.iter().map(|s| s.deletes).sum();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "@dinky cmd=diff identical={} tables={} changed={} ins={} upd={} del={} ms={}",
+            !any_diff,
+            total,
+            changed,
+            tot_ins,
+            tot_upd,
+            tot_del,
+            ai::format_f64_2(ms)
+        );
+        if total > 0 {
+            let shown = ai::effective_limit(top, total);
+            let _ = writeln!(
+                out,
+                "#tables[{shown}/{total}]\ttable\tstatus\tins\tupd\tdel\tskipped\tleft_root\tright_root"
+            );
+            for s in summaries.iter().take(shown) {
+                let l_short = &s.left_root[..8.min(s.left_root.len())];
+                let r_short = &s.right_root[..8.min(s.right_root.len())];
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    ai::sanitize_ai_cell(&s.table, 64),
+                    s.status,
+                    s.inserts,
+                    s.updates,
+                    s.deletes,
+                    s.entries_skipped,
+                    l_short,
+                    r_short,
+                );
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        }
+        print!("{out}");
+    } else if json_out {
         println!(
             "{}",
             serde_json::json!({
@@ -265,7 +435,11 @@ pub fn run_diff(args: &[String]) -> ExitCode {
         }
         println!(
             "diff {}: {} table(s) compared in {ms:.2} ms",
-            if any_diff { "FOUND DIFFERENCES" } else { "IDENTICAL" },
+            if any_diff {
+                "FOUND DIFFERENCES"
+            } else {
+                "IDENTICAL"
+            },
             summaries.len()
         );
     }
@@ -285,9 +459,11 @@ pub fn diff_databases(
     let left_db =
         Database::open_read_only(left_path, DinkyConfig::for_profile(NamedProfile::EdgeFlash))
             .map_err(|e| format!("failed opening '{}': {e}", left_path.display()))?;
-    let right_db =
-        Database::open_read_only(right_path, DinkyConfig::for_profile(NamedProfile::EdgeFlash))
-            .map_err(|e| format!("failed opening '{}': {e}", right_path.display()))?;
+    let right_db = Database::open_read_only(
+        right_path,
+        DinkyConfig::for_profile(NamedProfile::EdgeFlash),
+    )
+    .map_err(|e| format!("failed opening '{}': {e}", right_path.display()))?;
 
     let left_set: BTreeSet<String> = left_db.table_names().into_iter().collect();
     let right_set: BTreeSet<String> = right_db.table_names().into_iter().collect();
@@ -369,18 +545,25 @@ pub fn diff_databases(
 // ============================================================================
 
 pub fn run_top(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky top [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-p <PW> | --password-file <PATH>] [--interval-ms <N>] [--once] [--json]";
+    let usage = "usage: dinky top [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-p <PW> | --password-file <PATH>] [--interval-ms <N>] [--once] [--json | --ai] [--top <N>]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let mut conn = RemoteConnArgs::default();
     let mut interval_ms: u64 = 1_000;
     let mut once = false;
     let mut json_out = false;
+    let mut ai_out = false;
+    let mut top = ai::DEFAULT_TOP;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--host" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --host requires a value");
+                    if wants_ai {
+                        ai::print_err("--host requires a value", None);
+                    } else {
+                        eprintln!("error: --host requires a value");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.host = v.clone();
@@ -388,11 +571,19 @@ pub fn run_top(args: &[String]) -> ExitCode {
             }
             "-P" | "--port" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --port requires a port");
+                    if wants_ai {
+                        ai::print_err("--port requires a port", None);
+                    } else {
+                        eprintln!("error: --port requires a port");
+                    }
                     return ExitCode::FAILURE;
                 };
                 let Ok(p) = v.parse::<u16>() else {
-                    eprintln!("error: invalid port '{v}'");
+                    if wants_ai {
+                        ai::print_err(&format!("invalid port '{v}'"), None);
+                    } else {
+                        eprintln!("error: invalid port '{v}'");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.port = p;
@@ -400,7 +591,11 @@ pub fn run_top(args: &[String]) -> ExitCode {
             }
             "-S" | "--socket" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --socket requires a path");
+                    if wants_ai {
+                        ai::print_err("--socket requires a path", None);
+                    } else {
+                        eprintln!("error: --socket requires a path");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.socket = Some(PathBuf::from(v));
@@ -408,7 +603,11 @@ pub fn run_top(args: &[String]) -> ExitCode {
             }
             "-p" | "--password" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --password requires a value");
+                    if wants_ai {
+                        ai::print_err("--password requires a value", None);
+                    } else {
+                        eprintln!("error: --password requires a value");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.password = Some(v.clone());
@@ -416,13 +615,21 @@ pub fn run_top(args: &[String]) -> ExitCode {
             }
             "--password-file" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --password-file requires a path");
+                    if wants_ai {
+                        ai::print_err("--password-file requires a path", None);
+                    } else {
+                        eprintln!("error: --password-file requires a path");
+                    }
                     return ExitCode::FAILURE;
                 };
                 match read_password_file(Path::new(v)) {
                     Ok(pw) => conn.password = Some(pw),
                     Err(e) => {
-                        eprintln!("error: {e}");
+                        if wants_ai {
+                            ai::print_err(&e, None);
+                        } else {
+                            eprintln!("error: {e}");
+                        }
                         return ExitCode::FAILURE;
                     }
                 }
@@ -430,11 +637,19 @@ pub fn run_top(args: &[String]) -> ExitCode {
             }
             "--interval-ms" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --interval-ms requires milliseconds");
+                    if wants_ai {
+                        ai::print_err("--interval-ms requires milliseconds", None);
+                    } else {
+                        eprintln!("error: --interval-ms requires milliseconds");
+                    }
                     return ExitCode::FAILURE;
                 };
                 let Ok(ms) = v.parse::<u64>() else {
-                    eprintln!("error: invalid --interval-ms '{v}'");
+                    if wants_ai {
+                        ai::print_err(&format!("invalid --interval-ms '{v}'"), None);
+                    } else {
+                        eprintln!("error: invalid --interval-ms '{v}'");
+                    }
                     return ExitCode::FAILURE;
                 };
                 interval_ms = ms.max(200);
@@ -449,21 +664,53 @@ pub fn run_top(args: &[String]) -> ExitCode {
                 once = true;
                 i += 1;
             }
+            "--ai" => {
+                // Auto-imply --once so agents never hang on the live TUI loop.
+                ai_out = true;
+                once = true;
+                i += 1;
+            }
+            "--top" => {
+                match ai::parse_top_arg(args.get(i + 1)) {
+                    Ok(n) => top = n,
+                    Err(msg) => {
+                        if wants_ai {
+                            ai::print_err(&msg, None);
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             "--help" => {
                 println!("{usage}");
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), Some(usage));
+                } else {
+                    eprintln!("error: unexpected argument '{other}'\n{usage}");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let mut client = match conn.connect() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("top error: {e}");
+            if ai_out {
+                ai::print_err(&format!("top error: {e}"), None);
+            } else {
+                eprintln!("top error: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -474,14 +721,22 @@ pub fn run_top(args: &[String]) -> ExitCode {
         let status = match client.server_status() {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("top status error: {e}");
+                if ai_out {
+                    ai::print_err(&format!("top status error: {e}"), None);
+                } else {
+                    eprintln!("top status error: {e}");
+                }
                 return ExitCode::FAILURE;
             }
         };
         let dbs = match client.list_databases() {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("top databases error: {e}");
+                if ai_out {
+                    ai::print_err(&format!("top databases error: {e}"), None);
+                } else {
+                    eprintln!("top databases error: {e}");
+                }
                 return ExitCode::FAILURE;
             }
         };
@@ -497,6 +752,50 @@ pub fn run_top(args: &[String]) -> ExitCode {
             })
             .unwrap_or(0.0);
         prev_queries = Some((status.total_queries, now));
+
+        if ai_out {
+            let total = dbs.len();
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "@dinky cmd=top ver={} up_s={} conns={}/{} queries={} pool_mib={} pages={}/{} swizzled={}/{} checkpoints={} open_dbs={} dbs={} sample=none",
+                ai::sanitize_ai_scalar(&status.version, 32),
+                status.uptime_secs,
+                status.active_connections,
+                status.max_connections,
+                status.total_queries,
+                status.buffer_pool_mib,
+                status.cached_pages,
+                status.capacity_pages,
+                status.swizzled_nodes,
+                status.max_swizzled_nodes,
+                status.checkpoints_run,
+                status.open_databases,
+                total,
+            );
+            if total > 0 {
+                let shown = ai::effective_limit(top, total);
+                let _ = writeln!(
+                    out,
+                    "#databases[{shown}/{total}]\tname\topen\ttables\tfile_kib\twal_kib\tepoch"
+                );
+                for d in dbs.iter().take(shown) {
+                    let _ = writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        ai::sanitize_ai_cell(&d.name, 64),
+                        d.is_open,
+                        d.table_count,
+                        ai::format_kib_1(d.file_bytes),
+                        ai::format_kib_1(d.wal_bytes),
+                        d.epoch,
+                    );
+                }
+                ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+            }
+            print!("{out}");
+            return ExitCode::SUCCESS;
+        }
 
         if json_out {
             let db_json: Vec<_> = dbs
@@ -578,22 +877,33 @@ pub fn run_top(args: &[String]) -> ExitCode {
 // ============================================================================
 
 pub fn run_bench(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky bench [--rows <N>] [--reads <N>] [--path <file.dinky>] [--json]";
+    let usage =
+        "usage: dinky bench [--rows <N>] [--reads <N>] [--path <file.dinky>] [--json | --ai]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let mut rows: usize = 2_000;
     let mut reads: usize = 500;
     let mut custom_path: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut ai_out = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--rows" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --rows requires an integer");
+                    if wants_ai {
+                        ai::print_err("--rows requires an integer", None);
+                    } else {
+                        eprintln!("error: --rows requires an integer");
+                    }
                     return ExitCode::FAILURE;
                 };
                 let Ok(n) = v.parse::<usize>() else {
-                    eprintln!("error: invalid --rows '{v}'");
+                    if wants_ai {
+                        ai::print_err(&format!("invalid --rows '{v}'"), None);
+                    } else {
+                        eprintln!("error: invalid --rows '{v}'");
+                    }
                     return ExitCode::FAILURE;
                 };
                 rows = n.max(10);
@@ -601,11 +911,19 @@ pub fn run_bench(args: &[String]) -> ExitCode {
             }
             "--reads" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --reads requires an integer");
+                    if wants_ai {
+                        ai::print_err("--reads requires an integer", None);
+                    } else {
+                        eprintln!("error: --reads requires an integer");
+                    }
                     return ExitCode::FAILURE;
                 };
                 let Ok(n) = v.parse::<usize>() else {
-                    eprintln!("error: invalid --reads '{v}'");
+                    if wants_ai {
+                        ai::print_err(&format!("invalid --reads '{v}'"), None);
+                    } else {
+                        eprintln!("error: invalid --reads '{v}'");
+                    }
                     return ExitCode::FAILURE;
                 };
                 reads = n.max(10);
@@ -613,7 +931,11 @@ pub fn run_bench(args: &[String]) -> ExitCode {
             }
             "--path" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --path requires a file path");
+                    if wants_ai {
+                        ai::print_err("--path requires a file path", None);
+                    } else {
+                        eprintln!("error: --path requires a file path");
+                    }
                     return ExitCode::FAILURE;
                 };
                 custom_path = Some(PathBuf::from(v));
@@ -623,27 +945,54 @@ pub fn run_bench(args: &[String]) -> ExitCode {
                 json_out = true;
                 i += 1;
             }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                if let Err(msg) = ai::parse_top_arg(args.get(i + 1)) {
+                    if wants_ai {
+                        ai::print_err(&msg, None);
+                    } else {
+                        eprintln!("error: {msg}");
+                    }
+                    return ExitCode::FAILURE;
+                }
+                i += 2;
+            }
             "-h" | "--help" => {
                 println!("{usage}");
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), Some(usage));
+                } else {
+                    eprintln!("error: unexpected argument '{other}'\n{usage}");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
 
-    let temp_dir = custom_path.is_none().then(|| {
-        std::env::temp_dir().join(format!("dinky-bench-{}", std::process::id()))
-    });
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
+    let temp_dir = custom_path
+        .is_none()
+        .then(|| std::env::temp_dir().join(format!("dinky-bench-{}", std::process::id())));
     let db_path = if let Some(ref p) = custom_path {
         p.clone()
     } else {
         let d = temp_dir.as_ref().unwrap();
         let _ = fs::remove_dir_all(d);
         if let Err(e) = fs::create_dir_all(d) {
-            eprintln!("bench error creating temp dir: {e}");
+            if ai_out {
+                ai::print_err(&format!("bench error creating temp dir: {e}"), None);
+            } else {
+                eprintln!("bench error creating temp dir: {e}");
+            }
             return ExitCode::FAILURE;
         }
         d.join("bench.dinky")
@@ -653,7 +1002,11 @@ pub fn run_bench(args: &[String]) -> ExitCode {
     let db = match Database::open(&db_path, DinkyConfig::for_profile(NamedProfile::HtapFast)) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("bench open error: {e}");
+            if ai_out {
+                ai::print_err(&format!("bench open error: {e}"), None);
+            } else {
+                eprintln!("bench open error: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -661,7 +1014,11 @@ pub fn run_bench(args: &[String]) -> ExitCode {
     if let Err(e) = qe.execute_sql(
         "CREATE TABLE bench_kv (id INT PRIMARY KEY, grp INT, score DOUBLE, body TEXT);",
     ) {
-        eprintln!("bench DDL error: {e}");
+        if ai_out {
+            ai::print_err(&format!("bench DDL error: {e}"), None);
+        } else {
+            eprintln!("bench DDL error: {e}");
+        }
         return ExitCode::FAILURE;
     }
 
@@ -683,7 +1040,11 @@ pub fn run_bench(args: &[String]) -> ExitCode {
         }
         sql.push(';');
         if let Err(e) = qe.execute_sql(&sql) {
-            eprintln!("bench insert error: {e}");
+            if ai_out {
+                ai::print_err(&format!("bench insert error: {e}"), None);
+            } else {
+                eprintln!("bench insert error: {e}");
+            }
             return ExitCode::FAILURE;
         }
         id = end;
@@ -700,7 +1061,11 @@ pub fn run_bench(args: &[String]) -> ExitCode {
         let q0 = Instant::now();
         let sql = format!("SELECT id, score, body FROM bench_kv WHERE id = {key};");
         if let Err(e) = qe.execute_sql(&sql) {
-            eprintln!("bench read error: {e}");
+            if ai_out {
+                ai::print_err(&format!("bench read error: {e}"), None);
+            } else {
+                eprintln!("bench read error: {e}");
+            }
             return ExitCode::FAILURE;
         }
         read_hist.record(q0.elapsed().as_micros().max(1) as u64);
@@ -710,13 +1075,17 @@ pub fn run_bench(args: &[String]) -> ExitCode {
 
     // 3. Analytical GROUP BY aggregate scan.
     let t_agg = Instant::now();
-    let agg_rows = match qe.execute_sql(
-        "SELECT grp, COUNT(*), SUM(score) FROM bench_kv GROUP BY grp ORDER BY grp;",
-    ) {
+    let agg_rows = match qe
+        .execute_sql("SELECT grp, COUNT(*), SUM(score) FROM bench_kv GROUP BY grp ORDER BY grp;")
+    {
         Ok(ExecResult::Rows { rows: r, .. }) => r.len(),
         Ok(_) => 0,
         Err(e) => {
-            eprintln!("bench aggregate error: {e}");
+            if ai_out {
+                ai::print_err(&format!("bench aggregate error: {e}"), None);
+            } else {
+                eprintln!("bench aggregate error: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -732,7 +1101,37 @@ pub fn run_bench(args: &[String]) -> ExitCode {
         let _ = fs::remove_dir_all(d);
     }
 
-    if json_out {
+    if ai_out {
+        println!(
+            "@dinky cmd=bench ver={} simd={} rows={} reads={} agg_groups={}",
+            env!("CARGO_PKG_VERSION"),
+            ai::sanitize_ai_scalar(&caps.to_string(), 32),
+            rows,
+            reads,
+            agg_rows,
+        );
+        println!("#bench[3/3]\top\tcount\tms\trate_per_s\tp50_us\tp95_us\tp99_us");
+        println!(
+            "insert\t{}\t{}\t{:.0}\t-\t-\t-",
+            rows,
+            ai::format_f64_2(insert_secs * 1000.0),
+            insert_rps
+        );
+        println!(
+            "point_read\t{}\t{}\t{:.0}\t{}\t{}\t{}",
+            reads,
+            ai::format_f64_2(read_secs * 1000.0),
+            read_qps,
+            p50_us,
+            p95_us,
+            p99_us
+        );
+        println!(
+            "group_agg\t{}\t{}\t-\t-\t-\t-",
+            agg_rows,
+            ai::format_f64_2(agg_ms)
+        );
+    } else if json_out {
         println!(
             "{}",
             serde_json::json!({
@@ -778,7 +1177,8 @@ mod tests {
         let right = dir.join("right.dinky");
 
         {
-            let db = Database::open(&left, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
+            let db =
+                Database::open(&left, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
             let qe = db.query_engine();
             qe.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT);")
                 .unwrap();
@@ -787,7 +1187,8 @@ mod tests {
             db.checkpoint().unwrap();
         }
         {
-            let db = Database::open(&right, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
+            let db =
+                Database::open(&right, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
             let qe = db.query_engine();
             qe.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT);")
                 .unwrap();

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ use dinkydb_io::{verify_page_frame, PageKind};
 use dinkydb_server::DEFAULT_DINKY_RPC_SOCKET;
 use dinkydb_server::{DinkyClient, DEFAULT_DINKY_RPC_PORT};
 use serde::Serialize;
+
+use crate::ai;
 
 /// Parsed connection flags shared by remote `dinky admin`, `dinky dump`, `dinky restore`, `dinky top`.
 #[derive(Debug, Clone)]
@@ -97,9 +100,12 @@ pub fn read_password_file(path: &Path) -> Result<String, String> {
 // ============================================================================
 
 pub fn run_admin(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [-p <PW> | --password-file <PATH>] [--timeout <SECS>] [--json] <ping|status|databases|stats|checkpoint|vacuum|analyze>";
+    let usage = "usage: dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [-p <PW> | --password-file <PATH>] [--timeout <SECS>] [--json | --ai] [--top <N>] <ping|status|databases|stats|checkpoint|vacuum|analyze>";
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let mut conn = RemoteConnArgs::default();
     let mut json_out = false;
+    let mut ai_out = false;
+    let mut top = ai::DEFAULT_TOP;
     let mut subcmd: Option<String> = None;
 
     let mut i = 0;
@@ -107,7 +113,11 @@ pub fn run_admin(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--host" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --host requires a value");
+                    if wants_ai {
+                        ai::print_err("--host requires a value", None);
+                    } else {
+                        eprintln!("error: --host requires a value");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.host = v.clone();
@@ -115,11 +125,19 @@ pub fn run_admin(args: &[String]) -> ExitCode {
             }
             "-P" | "--port" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --port requires a port");
+                    if wants_ai {
+                        ai::print_err("--port requires a port", None);
+                    } else {
+                        eprintln!("error: --port requires a port");
+                    }
                     return ExitCode::FAILURE;
                 };
                 let Ok(p) = v.parse::<u16>() else {
-                    eprintln!("error: invalid port '{v}'");
+                    if wants_ai {
+                        ai::print_err(&format!("invalid port '{v}'"), None);
+                    } else {
+                        eprintln!("error: invalid port '{v}'");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.port = p;
@@ -127,7 +145,11 @@ pub fn run_admin(args: &[String]) -> ExitCode {
             }
             "-S" | "--socket" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --socket requires a path");
+                    if wants_ai {
+                        ai::print_err("--socket requires a path", None);
+                    } else {
+                        eprintln!("error: --socket requires a path");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.socket = Some(PathBuf::from(v));
@@ -135,7 +157,11 @@ pub fn run_admin(args: &[String]) -> ExitCode {
             }
             "-D" | "--database" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --database requires a name");
+                    if wants_ai {
+                        ai::print_err("--database requires a name", None);
+                    } else {
+                        eprintln!("error: --database requires a name");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.database = Some(v.clone());
@@ -143,7 +169,11 @@ pub fn run_admin(args: &[String]) -> ExitCode {
             }
             "-p" | "--password" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --password requires a value");
+                    if wants_ai {
+                        ai::print_err("--password requires a value", None);
+                    } else {
+                        eprintln!("error: --password requires a value");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.password = Some(v.clone());
@@ -151,13 +181,21 @@ pub fn run_admin(args: &[String]) -> ExitCode {
             }
             "--password-file" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --password-file requires a path");
+                    if wants_ai {
+                        ai::print_err("--password-file requires a path", None);
+                    } else {
+                        eprintln!("error: --password-file requires a path");
+                    }
                     return ExitCode::FAILURE;
                 };
                 match read_password_file(Path::new(v)) {
                     Ok(pw) => conn.password = Some(pw),
                     Err(e) => {
-                        eprintln!("error: {e}");
+                        if wants_ai {
+                            ai::print_err(&e, None);
+                        } else {
+                            eprintln!("error: {e}");
+                        }
                         return ExitCode::FAILURE;
                     }
                 }
@@ -165,11 +203,19 @@ pub fn run_admin(args: &[String]) -> ExitCode {
             }
             "--timeout" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --timeout requires seconds");
+                    if wants_ai {
+                        ai::print_err("--timeout requires seconds", None);
+                    } else {
+                        eprintln!("error: --timeout requires seconds");
+                    }
                     return ExitCode::FAILURE;
                 };
                 let Ok(s) = v.parse::<u64>() else {
-                    eprintln!("error: invalid timeout '{v}'");
+                    if wants_ai {
+                        ai::print_err(&format!("invalid timeout '{v}'"), None);
+                    } else {
+                        eprintln!("error: invalid timeout '{v}'");
+                    }
                     return ExitCode::FAILURE;
                 };
                 conn.timeout_secs = s.max(1);
@@ -178,6 +224,24 @@ pub fn run_admin(args: &[String]) -> ExitCode {
             "--json" => {
                 json_out = true;
                 i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                match ai::parse_top_arg(args.get(i + 1)) {
+                    Ok(n) => top = n,
+                    Err(msg) => {
+                        if wants_ai {
+                            ai::print_err(&msg, None);
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
             }
             "--help" => {
                 println!("{usage}");
@@ -188,14 +252,26 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                 i += 1;
             }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), Some(usage));
+                } else {
+                    eprintln!("error: unexpected argument '{other}'\n{usage}");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let Some(cmd) = subcmd.as_deref() else {
-        eprintln!("{usage}");
+        if ai_out {
+            ai::print_err("missing admin subcommand", Some(usage));
+        } else {
+            eprintln!("{usage}");
+        }
         return ExitCode::FAILURE;
     };
 
@@ -203,7 +279,9 @@ pub fn run_admin(args: &[String]) -> ExitCode {
     let mut client = match conn.connect() {
         Ok(c) => c,
         Err(e) => {
-            if json_out {
+            if ai_out {
+                ai::print_err(&format!("admin error: {e}"), None);
+            } else if json_out {
                 println!("{}", serde_json::json!({ "ok": false, "error": e }));
             } else {
                 eprintln!("admin error: {e}");
@@ -216,7 +294,12 @@ pub fn run_admin(args: &[String]) -> ExitCode {
         "ping" => match client.ping() {
             Ok(()) => {
                 let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                if json_out {
+                if ai_out {
+                    println!(
+                        "@dinky cmd=admin sub=ping ok=true rtt_ms={}",
+                        ai::format_f64_2(rtt_ms)
+                    );
+                } else if json_out {
                     println!("{}", serde_json::json!({ "ok": true, "rtt_ms": rtt_ms }));
                 } else {
                     println!("pong ({rtt_ms:.2} ms)");
@@ -224,7 +307,9 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                if json_out {
+                if ai_out {
+                    ai::print_err(&format!("ping failed: {e}"), None);
+                } else if json_out {
                     println!(
                         "{}",
                         serde_json::json!({ "ok": false, "error": e.to_string() })
@@ -237,7 +322,25 @@ pub fn run_admin(args: &[String]) -> ExitCode {
         },
         "status" => match client.server_status() {
             Ok(st) => {
-                if json_out {
+                if ai_out {
+                    println!(
+                        "@dinky cmd=admin sub=status ver={} up_s={} open_dbs={} conns={}/{} total_conns={} rej_conns={} pool_mib={} pages={}/{} swizzled={}/{} queries={} checkpoints={}",
+                        ai::sanitize_ai_scalar(&st.version, 32),
+                        st.uptime_secs,
+                        st.open_databases,
+                        st.active_connections,
+                        st.max_connections,
+                        st.total_connections,
+                        st.rejected_connections,
+                        st.buffer_pool_mib,
+                        st.cached_pages,
+                        st.capacity_pages,
+                        st.swizzled_nodes,
+                        st.max_swizzled_nodes,
+                        st.total_queries,
+                        st.checkpoints_run,
+                    );
+                } else if json_out {
                     println!(
                         "{}",
                         serde_json::json!({
@@ -282,13 +385,42 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("status error: {e}");
+                if ai_out {
+                    ai::print_err(&format!("status error: {e}"), None);
+                } else {
+                    eprintln!("status error: {e}");
+                }
                 ExitCode::FAILURE
             }
         },
         "databases" | "dbs" => match client.list_databases() {
             Ok(dbs) => {
-                if json_out {
+                if ai_out {
+                    let total = dbs.len();
+                    let mut out = String::new();
+                    let _ = writeln!(out, "@dinky cmd=admin sub=databases count={total}");
+                    if total > 0 {
+                        let shown = ai::effective_limit(top, total);
+                        let _ = writeln!(
+                            out,
+                            "#databases[{shown}/{total}]\tname\topen\ttables\tfile_kib\twal_kib\tepoch"
+                        );
+                        for d in dbs.iter().take(shown) {
+                            let _ = writeln!(
+                                out,
+                                "{}\t{}\t{}\t{}\t{}\t{}",
+                                ai::sanitize_ai_cell(&d.name, 64),
+                                d.is_open,
+                                d.table_count,
+                                ai::format_kib_1(d.file_bytes),
+                                ai::format_kib_1(d.wal_bytes),
+                                d.epoch,
+                            );
+                        }
+                        ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+                    }
+                    print!("{out}");
+                } else if json_out {
                     let arr: Vec<_> = dbs
                         .iter()
                         .map(|d| {
@@ -311,25 +443,28 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                     for d in dbs {
                         println!(
                             "{:<24} {:<6} {:>7} {:>12} {:>10} {:>8}",
-                            d.name,
-                            d.is_open,
-                            d.table_count,
-                            d.file_bytes,
-                            d.wal_bytes,
-                            d.epoch
+                            d.name, d.is_open, d.table_count, d.file_bytes, d.wal_bytes, d.epoch
                         );
                     }
                 }
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("databases error: {e}");
+                if ai_out {
+                    ai::print_err(&format!("databases error: {e}"), None);
+                } else {
+                    eprintln!("databases error: {e}");
+                }
                 ExitCode::FAILURE
             }
         },
         "stats" => {
             if conn.database.is_none() {
-                eprintln!("error: 'dinky admin stats' requires -D <database>");
+                if ai_out {
+                    ai::print_err("'dinky admin stats' requires -D <database>", None);
+                } else {
+                    eprintln!("error: 'dinky admin stats' requires -D <database>");
+                }
                 return ExitCode::FAILURE;
             }
             match client.stats() {
@@ -340,7 +475,25 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                     } else {
                         (st.pool_hits as f64 / total_reads as f64) * 100.0
                     };
-                    if json_out {
+                    if ai_out {
+                        println!(
+                            "@dinky cmd=admin sub=stats db={} epoch={} tables={} wal_frames={} wal_syncs={} wal_batches={} wal_kib={} pool_pages={}/{} hit_pct={} hits={} misses={} evictions={} flushes={}",
+                            ai::sanitize_ai_scalar(conn.database.as_deref().unwrap_or(""), 64),
+                            st.epoch,
+                            st.table_count,
+                            st.wal_frames_written,
+                            st.wal_sync_calls,
+                            st.wal_group_batches,
+                            ai::format_kib_1(st.wal_bytes_written),
+                            st.pool_cached_pages,
+                            st.pool_capacity_pages,
+                            ai::format_f64_2(hit_rate),
+                            st.pool_hits,
+                            st.pool_misses,
+                            st.pool_evictions,
+                            st.pool_flushes,
+                        );
+                    } else if json_out {
                         println!(
                             "{}",
                             serde_json::json!({
@@ -384,20 +537,35 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("stats error: {e}");
+                    if ai_out {
+                        ai::print_err(&format!("stats error: {e}"), None);
+                    } else {
+                        eprintln!("stats error: {e}");
+                    }
                     ExitCode::FAILURE
                 }
             }
         }
         "checkpoint" => {
             if conn.database.is_none() {
-                eprintln!("error: 'dinky admin checkpoint' requires -D <database>");
+                if ai_out {
+                    ai::print_err("'dinky admin checkpoint' requires -D <database>", None);
+                } else {
+                    eprintln!("error: 'dinky admin checkpoint' requires -D <database>");
+                }
                 return ExitCode::FAILURE;
             }
             match client.checkpoint() {
                 Ok(flushed) => {
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    if json_out {
+                    if ai_out {
+                        println!(
+                            "@dinky cmd=admin sub=checkpoint ok=true db={} flushed_pages={} ms={}",
+                            ai::sanitize_ai_scalar(conn.database.as_deref().unwrap_or(""), 64),
+                            flushed,
+                            ai::format_f64_2(ms)
+                        );
+                    } else if json_out {
                         println!(
                             "{}",
                             serde_json::json!({
@@ -413,14 +581,22 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("checkpoint error: {e}");
+                    if ai_out {
+                        ai::print_err(&format!("checkpoint error: {e}"), None);
+                    } else {
+                        eprintln!("checkpoint error: {e}");
+                    }
                     ExitCode::FAILURE
                 }
             }
         }
         "vacuum" | "analyze" => {
             if conn.database.is_none() {
-                eprintln!("error: 'dinky admin {cmd}' requires -D <database>");
+                if ai_out {
+                    ai::print_err(&format!("'dinky admin {cmd}' requires -D <database>"), None);
+                } else {
+                    eprintln!("error: 'dinky admin {cmd}' requires -D <database>");
+                }
                 return ExitCode::FAILURE;
             }
             let sql = if cmd == "vacuum" {
@@ -431,7 +607,14 @@ pub fn run_admin(args: &[String]) -> ExitCode {
             match client.exec_sql(sql, &[]) {
                 Ok(_) => {
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    if json_out {
+                    if ai_out {
+                        println!(
+                            "@dinky cmd=admin sub={} ok=true db={} ms={}",
+                            cmd,
+                            ai::sanitize_ai_scalar(conn.database.as_deref().unwrap_or(""), 64),
+                            ai::format_f64_2(ms)
+                        );
+                    } else if json_out {
                         println!(
                             "{}",
                             serde_json::json!({
@@ -447,13 +630,21 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("{cmd} error: {e}");
+                    if ai_out {
+                        ai::print_err(&format!("{cmd} error: {e}"), None);
+                    } else {
+                        eprintln!("{cmd} error: {e}");
+                    }
                     ExitCode::FAILURE
                 }
             }
         }
         other => {
-            eprintln!("error: unknown admin subcommand '{other}'\n{usage}");
+            if ai_out {
+                ai::print_err(&format!("unknown admin subcommand '{other}'"), Some(usage));
+            } else {
+                eprintln!("error: unknown admin subcommand '{other}'\n{usage}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -506,35 +697,125 @@ pub struct PageKindSummary {
 }
 
 pub fn run_check(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky check <path.dinky> [--json] [--quiet]";
+    let usage = "usage: dinky check <path.dinky> [--json | --ai] [--quiet] [--top <N>]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let mut path_arg: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut ai_out = false;
     let mut quiet = false;
+    let mut top = ai::DEFAULT_TOP;
 
-    for arg in args {
-        match arg.as_str() {
-            "--json" => json_out = true,
-            "-q" | "--quiet" => quiet = true,
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "-q" | "--quiet" => {
+                quiet = true;
+                i += 1;
+            }
+            "--top" => {
+                match ai::parse_top_arg(args.get(i + 1)) {
+                    Ok(n) => top = n,
+                    Err(msg) => {
+                        if wants_ai {
+                            ai::print_err(&msg, None);
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             "-h" | "--help" => {
                 println!("{usage}");
                 return ExitCode::SUCCESS;
             }
-            s if !s.starts_with('-') && path_arg.is_none() => path_arg = Some(PathBuf::from(s)),
+            s if !s.starts_with('-') && path_arg.is_none() => {
+                path_arg = Some(PathBuf::from(s));
+                i += 1;
+            }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), Some(usage));
+                } else {
+                    eprintln!("error: unexpected argument '{other}'\n{usage}");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let Some(db_path) = path_arg else {
-        eprintln!("{usage}");
+        if ai_out {
+            ai::print_err("missing <path.dinky>", Some(usage));
+        } else {
+            eprintln!("{usage}");
+        }
         return ExitCode::FAILURE;
     };
 
     let report = check_database_file(&db_path);
 
-    if json_out {
+    if ai_out {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "@dinky cmd=check file={} ok={} pages={} verified={} blank={} corrupt={} tables={} rows={} wal_kib={} wal_frames={} wal_torn_b={} errors={} ms={}",
+            ai::sanitize_ai_path_scalar(&report.file, ai::DEFAULT_AI_PATH_CAP),
+            report.ok,
+            report.total_pages,
+            report.verified_pages,
+            report.zero_pages,
+            report.corrupt_pages.len(),
+            report.tables_checked,
+            report.total_rows,
+            ai::format_kib_1(report.wal_bytes),
+            report.wal_valid_frames,
+            report.wal_torn_tail_bytes,
+            report.errors.len(),
+            ai::format_f64_2(report.elapsed_ms),
+        );
+        if !report.corrupt_pages.is_empty() {
+            let total = report.corrupt_pages.len();
+            let shown = ai::effective_limit(top, total);
+            let _ = writeln!(out, "#corrupt[{shown}/{total}]\tpage_id\treason");
+            for cp in report.corrupt_pages.iter().take(shown) {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}",
+                    cp.page_id,
+                    ai::sanitize_ai_cell(&cp.reason, ai::DEFAULT_AI_CELL_CAP)
+                );
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        }
+        if !report.errors.is_empty() {
+            let total = report.errors.len();
+            let shown = ai::effective_limit(top, total);
+            let _ = writeln!(out, "#errors[{shown}/{total}]\terror");
+            for err in report.errors.iter().take(shown) {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    ai::sanitize_ai_cell(err, ai::DEFAULT_AI_CELL_CAP)
+                );
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        }
+        print!("{out}");
+    } else if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&report).unwrap_or_default()
@@ -624,7 +905,9 @@ pub fn check_database_file(db_path: &Path) -> CheckReport {
 
     let mut head = vec![0u8; 32_768.min(file_bytes as usize)];
     if let Err(e) = file.read_exact(&mut head) {
-        report.errors.push(format!("failed reading file header: {e}"));
+        report
+            .errors
+            .push(format!("failed reading file header: {e}"));
         report.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         return report;
     }
@@ -760,9 +1043,7 @@ pub fn detect_superblock_from_head(head: &[u8]) -> Option<(u32, Superblock)> {
             {
                 if let Ok(sb) = Superblock::decode_payload(payload) {
                     if sb.page_size == ps as u32 {
-                        let replace = best
-                            .as_ref()
-                            .is_none_or(|(_, cur)| sb.epoch > cur.epoch);
+                        let replace = best.as_ref().is_none_or(|(_, cur)| sb.epoch > cur.epoch);
                         if replace {
                             best = Some((sb.page_size, sb));
                         }
@@ -802,8 +1083,8 @@ mod tests {
         let db_path = dir.join("sample.dinky");
 
         {
-            let db = Database::open(&db_path, DinkyConfig::for_profile(NamedProfile::HtapFast))
-                .unwrap();
+            let db =
+                Database::open(&db_path, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
             let qe = db.query_engine();
             qe.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, v TEXT);")
                 .unwrap();

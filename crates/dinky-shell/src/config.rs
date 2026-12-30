@@ -5,10 +5,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use dinkydb_server::DEFAULT_DINKY_RPC_PORT;
 use dinkydb_config::{
     discover_config_file, read_secret, ConfigSource, EnvOverrides, ValidationReport,
 };
+use dinkydb_server::DEFAULT_DINKY_RPC_PORT;
 use serde::{Deserialize, Serialize};
 
 use crate::format::OutputFormat;
@@ -140,7 +140,7 @@ impl ClientConfig {
             v.push(
                 "format",
                 format!(
-                    "unknown output format '{}' (expected box|ascii|expanded|csv|tsv|json|ndjson)",
+                    "unknown output format '{}' (expected box|ascii|expanded|csv|tsv|json|ndjson|ai)",
                     self.format
                 ),
             );

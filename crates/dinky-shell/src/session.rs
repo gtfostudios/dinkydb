@@ -13,6 +13,7 @@ use dinkydb_hw::cpu_caps;
 use dinkydb_math::{round2, Ewma, Log2Histogram};
 use dinkydb_sec::{atomic_write_file, redact_secrets};
 
+use crate::ai::{render_ai_affected, render_ai_message, render_ai_rows, DEFAULT_AI_TOP};
 use crate::format::{render_result_rows, OutputFormat};
 use crate::sql_util::{complete_token, highlight_sql_line, split_statements, ParsedStatement};
 use crate::{QueryOutcome, ShellBackend, ShellError};
@@ -94,6 +95,8 @@ pub struct ShellSession {
     query_count: u64,
     /// Last rendered visual line length (for clean `\r\x1b[K` redraws).
     last_render_cols: usize,
+    /// Row cap applied in `OutputFormat::Ai` mode (`0` = all rows).
+    ai_top: usize,
 }
 
 impl ShellSession {
@@ -126,7 +129,19 @@ impl ShellSession {
             latency_ewma: Ewma::new(0.25),
             query_count: 0,
             last_render_cols: 0,
+            ai_top: DEFAULT_AI_TOP,
         }
+    }
+
+    /// Configures the row cap used when rendering [`OutputFormat::Ai`] (`0` = all rows).
+    pub fn with_ai_top(mut self, top: usize) -> Self {
+        self.ai_top = top;
+        self
+    }
+
+    /// Updates the row cap used when rendering [`OutputFormat::Ai`] (`0` = all rows).
+    pub fn set_ai_top(&mut self, top: usize) {
+        self.ai_top = top;
     }
 
     /// Seeds initial command history (loaded from disk by `dinky-client`).
@@ -168,7 +183,10 @@ impl ShellSession {
         let reset = if self.opts.use_color { "\x1b[0m" } else { "" };
         let db_str = self.backend.active_db().unwrap_or("(no db selected)");
         let endpoint = self.backend.endpoint_label();
-        let _ = write!(out, "\x1b]0;dinky: {endpoint}/{db_str}\x07\r\n{dim}{notice}{reset}\r\n");
+        let _ = write!(
+            out,
+            "\x1b]0;dinky: {endpoint}/{db_str}\x07\r\n{dim}{notice}{reset}\r\n"
+        );
         self.last_render_cols = 0;
         self.append_prompt_and_line(&mut out);
         out.into_bytes()
@@ -183,7 +201,11 @@ impl ShellSession {
     /// Returns the startup banner + initial prompt bytes (with CRLF for raw VT100 terminals).
     pub fn banner(&mut self) -> Vec<u8> {
         let mut out = String::new();
-        let accent = if self.opts.use_color { "\x1b[1;36m" } else { "" };
+        let accent = if self.opts.use_color {
+            "\x1b[1;36m"
+        } else {
+            ""
+        };
         let dim = if self.opts.use_color { "\x1b[90m" } else { "" };
         let ok = if self.opts.use_color { "\x1b[32m" } else { "" };
         let reset = if self.opts.use_color { "\x1b[0m" } else { "" };
@@ -221,7 +243,12 @@ impl ShellSession {
         }
         // Single meta-command line in batch mode (e.g. `-e "\dt"` or `-e "\l"`).
         if trimmed.starts_with('\\') {
-            self.run_meta_command(trimmed, &mut out, false);
+            if let Err(err_msg) = self.run_meta_command_checked(trimmed, &mut out, false) {
+                if self.opts.format == OutputFormat::Ai {
+                    return Err(ShellError::Sql(err_msg));
+                }
+                let _ = writeln!(out, "ERROR: {err_msg}");
+            }
             return Ok(out);
         }
         let split = split_statements(script);
@@ -571,8 +598,12 @@ impl ShellSession {
     }
 
     fn handle_tab(&mut self, out: &mut String) -> bool {
-        let (tok_start, cands) =
-            complete_token(&self.line, self.cursor, &self.cached_tables, &self.cached_dbs);
+        let (tok_start, cands) = complete_token(
+            &self.line,
+            self.cursor,
+            &self.cached_tables,
+            &self.cached_dbs,
+        );
         if cands.is_empty() {
             return false;
         }
@@ -715,7 +746,11 @@ impl ShellSession {
         for stmt in split.complete {
             let mut plain = String::new();
             if let Err(e) = self.execute_statement(&stmt, &mut plain, true) {
-                let err_c = if self.opts.use_color { "\x1b[1;31m" } else { "" };
+                let err_c = if self.opts.use_color {
+                    "\x1b[1;31m"
+                } else {
+                    ""
+                };
                 let reset = if self.opts.use_color { "\x1b[0m" } else { "" };
                 let _ = writeln!(plain, "{err_c}ERROR:{reset} {e}");
             }
@@ -725,7 +760,10 @@ impl ShellSession {
     }
 
     fn switch_database(&mut self, db_name: &str, out: &mut String) -> bool {
-        let clean = db_name.trim().trim_end_matches(';').trim_matches(|c| matches!(c, '`' | '"' | '\''));
+        let clean = db_name
+            .trim()
+            .trim_end_matches(';')
+            .trim_matches(|c| matches!(c, '`' | '"' | '\''));
         if clean.is_empty() {
             let _ = writeln!(out, "Usage: \\use <database>");
             return false;
@@ -739,7 +777,11 @@ impl ShellSession {
                 true
             }
             Err(e) => {
-                let err = if self.opts.use_color { "\x1b[1;31m" } else { "" };
+                let err = if self.opts.use_color {
+                    "\x1b[1;31m"
+                } else {
+                    ""
+                };
                 let reset = if self.opts.use_color { "\x1b[0m" } else { "" };
                 let _ = writeln!(out, "{err}ERROR:{reset} {e}");
                 false
@@ -767,40 +809,73 @@ impl ShellSession {
             self.opts.format
         };
 
-        let dim = if self.opts.use_color && interactive { "\x1b[90m" } else { "" };
-        let reset = if self.opts.use_color && interactive { "\x1b[0m" } else { "" };
+        let dim = if self.opts.use_color && interactive {
+            "\x1b[90m"
+        } else {
+            ""
+        };
+        let reset = if self.opts.use_color && interactive {
+            "\x1b[0m"
+        } else {
+            ""
+        };
+        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
 
         match outcome {
             QueryOutcome::Rows { columns, rows } => {
-                let n = rows.len();
-                let rendered = render_result_rows(
-                    &columns,
-                    &rows,
-                    fmt,
-                    self.opts.use_color && interactive,
-                    self.opts.term_cols,
-                );
-                out.push_str(&rendered);
-                if interactive && self.opts.show_timing {
-                    let _ = writeln!(
-                        out,
-                        "{dim}({n} {} in {:.2} ms){reset}",
-                        if n == 1 { "row" } else { "rows" },
-                        elapsed.as_secs_f64() * 1000.0
+                if fmt == OutputFormat::Ai {
+                    out.push_str(&render_ai_rows(
+                        "dinky-client",
+                        &columns,
+                        &rows,
+                        self.ai_top,
+                        Some(elapsed_ms),
+                    ));
+                } else {
+                    let n = rows.len();
+                    let rendered = render_result_rows(
+                        &columns,
+                        &rows,
+                        fmt,
+                        self.opts.use_color && interactive,
+                        self.opts.term_cols,
                     );
+                    out.push_str(&rendered);
+                    if interactive && self.opts.show_timing {
+                        let _ = writeln!(
+                            out,
+                            "{dim}({n} {} in {elapsed_ms:.2} ms){reset}",
+                            if n == 1 { "row" } else { "rows" },
+                        );
+                    }
                 }
             }
             QueryOutcome::Affected {
                 count,
                 last_auto_id,
             } => {
-                if interactive || matches!(fmt, OutputFormat::Box | OutputFormat::Ascii | OutputFormat::Expanded) {
-                    let mut summary = format!("OK, {count} {} affected", if count == 1 { "row" } else { "rows" });
+                if fmt == OutputFormat::Ai {
+                    out.push_str(&render_ai_affected(
+                        "dinky-client",
+                        count,
+                        last_auto_id,
+                        elapsed_ms,
+                    ));
+                } else if interactive
+                    || matches!(
+                        fmt,
+                        OutputFormat::Box | OutputFormat::Ascii | OutputFormat::Expanded
+                    )
+                {
+                    let mut summary = format!(
+                        "OK, {count} {} affected",
+                        if count == 1 { "row" } else { "rows" }
+                    );
                     if last_auto_id > 0 {
                         let _ = write!(summary, " (last_auto_id={last_auto_id})");
                     }
                     if self.opts.show_timing {
-                        let _ = write!(summary, " ({:.2} ms)", elapsed.as_secs_f64() * 1000.0);
+                        let _ = write!(summary, " ({elapsed_ms:.2} ms)");
                     }
                     let _ = writeln!(out, "{dim}{summary}{reset}");
                 }
@@ -815,9 +890,18 @@ impl ShellSession {
                 }
             }
             QueryOutcome::Message(msg) => {
-                let _ = writeln!(out, "{msg}");
-                if interactive && self.opts.show_timing {
-                    let _ = writeln!(out, "{dim}({:.2} ms){reset}", elapsed.as_secs_f64() * 1000.0);
+                if fmt == OutputFormat::Ai {
+                    out.push_str(&render_ai_message(
+                        "dinky-client",
+                        &msg,
+                        elapsed_ms,
+                        self.ai_top,
+                    ));
+                } else {
+                    let _ = writeln!(out, "{msg}");
+                    if interactive && self.opts.show_timing {
+                        let _ = writeln!(out, "{dim}({elapsed_ms:.2} ms){reset}");
+                    }
                 }
             }
         }
@@ -831,8 +915,45 @@ impl ShellSession {
         Ok(())
     }
 
+    fn render_table_rows(
+        &self,
+        columns: &[String],
+        rows: &[Vec<Value>],
+        interactive: bool,
+        elapsed_ms: f64,
+    ) -> String {
+        if self.opts.format == OutputFormat::Ai {
+            render_ai_rows("dinky-client", columns, rows, self.ai_top, Some(elapsed_ms))
+        } else {
+            render_result_rows(
+                columns,
+                rows,
+                self.opts.format,
+                self.opts.use_color && interactive,
+                self.opts.term_cols,
+            )
+        }
+    }
+
     /// Runs a backslash meta-command. Returns `true` if the active database/title changed.
     fn run_meta_command(&mut self, cmd_line: &str, out: &mut String, interactive: bool) -> bool {
+        match self.run_meta_command_checked(cmd_line, out, interactive) {
+            Ok(changed) => changed,
+            Err(err_msg) => {
+                let _ = writeln!(out, "ERROR: {err_msg}");
+                false
+            }
+        }
+    }
+
+    /// Runs a backslash meta-command, surfacing errors explicitly for `--ai` batch callers.
+    fn run_meta_command_checked(
+        &mut self,
+        cmd_line: &str,
+        out: &mut String,
+        interactive: bool,
+    ) -> Result<bool, String> {
+        let started = Instant::now();
         let mut parts = cmd_line.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         let arg = parts.next().map(str::trim).unwrap_or("");
@@ -842,93 +963,107 @@ impl ShellSession {
                 let _ = writeln!(out, "Meta-commands:");
                 let _ = writeln!(out, "  \\l, \\databases        List databases on server");
                 let _ = writeln!(out, "  \\use <db>, \\c <db>    Switch active database");
-                let _ = writeln!(out, "  \\dt [pattern]         List tables in active database");
-                let _ = writeln!(out, "  \\d <table>            Describe table columns & schema");
-                let _ = writeln!(out, "  \\x                    Toggle expanded vertical output");
-                let _ = writeln!(out, "  \\format <mode>        Set output: box|ascii|expanded|csv|tsv|json|ndjson");
+                let _ = writeln!(
+                    out,
+                    "  \\dt [pattern]         List tables in active database"
+                );
+                let _ = writeln!(
+                    out,
+                    "  \\d <table>            Describe table columns & schema"
+                );
+                let _ = writeln!(
+                    out,
+                    "  \\x                    Toggle expanded vertical output"
+                );
+                let _ = writeln!(out, "  \\format <mode>        Set output: box|ascii|expanded|csv|tsv|json|ndjson|ai");
                 let _ = writeln!(out, "  \\timing               Toggle query timing");
                 let _ = writeln!(out, "  \\color [on|off]       Toggle ANSI colors");
-                let _ = writeln!(out, "  \\status               Server fleet telemetry + SIMD tier + session latency");
+                let _ = writeln!(
+                    out,
+                    "  \\status               Server fleet telemetry + SIMD tier + session latency"
+                );
                 let _ = writeln!(out, "  \\explain <sql>        Show query plan");
                 if self.opts.allow_file_io {
                     let _ = writeln!(out, "  \\i <file.sql>         Execute SQL script file");
-                    let _ = writeln!(out, "  \\o [file]             Write query output to file (empty to stop)");
-                    let _ = writeln!(out, "  \\export <file> <SQL>  Export query rows to .csv/.tsv/.json/.ndjson");
-                    let _ = writeln!(out, "  \\import <tbl> <file>  Import CSV/TSV rows into a table");
+                    let _ = writeln!(
+                        out,
+                        "  \\o [file]             Write query output to file (empty to stop)"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  \\export <file> <SQL>  Export query rows to .csv/.tsv/.json/.ndjson"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  \\import <tbl> <file>  Import CSV/TSV rows into a table"
+                    );
                 }
                 let _ = writeln!(out, "  \\clear                Clear screen");
                 let _ = writeln!(out, "  \\q                    Quit");
-                false
+                Ok(false)
             }
-            "\\l" | "\\databases" => {
-                match self.backend.list_databases() {
-                    Ok(dbs) => {
-                        self.cached_dbs = dbs.iter().map(|d| d.name.clone()).collect();
-                        let cols = vec![
-                            "database".into(),
-                            "open".into(),
-                            "tables".into(),
-                            "file_bytes".into(),
-                            "wal_bytes".into(),
-                            "epoch".into(),
-                        ];
-                        let rows: Vec<Vec<Value>> = dbs
-                            .into_iter()
-                            .map(|d| {
-                                vec![
-                                    Value::Text(d.name),
-                                    Value::Bool(d.is_open),
-                                    Value::Int(d.table_count as i64),
-                                    Value::Int(d.file_bytes as i64),
-                                    Value::Int(d.wal_bytes as i64),
-                                    Value::Int(d.epoch as i64),
-                                ]
-                            })
-                            .collect();
-                        out.push_str(&render_result_rows(
-                            &cols,
-                            &rows,
-                            self.opts.format,
-                            self.opts.use_color && interactive,
-                            self.opts.term_cols,
-                        ));
-                    }
-                    Err(e) => {
-                        let _ = writeln!(out, "ERROR: {e}");
-                    }
+            "\\l" | "\\databases" => match self.backend.list_databases() {
+                Ok(dbs) => {
+                    self.cached_dbs = dbs.iter().map(|d| d.name.clone()).collect();
+                    let cols = vec![
+                        "database".into(),
+                        "open".into(),
+                        "tables".into(),
+                        "file_bytes".into(),
+                        "wal_bytes".into(),
+                        "epoch".into(),
+                    ];
+                    let rows: Vec<Vec<Value>> = dbs
+                        .into_iter()
+                        .map(|d| {
+                            vec![
+                                Value::Text(d.name),
+                                Value::Bool(d.is_open),
+                                Value::Int(d.table_count as i64),
+                                Value::Int(d.file_bytes as i64),
+                                Value::Int(d.wal_bytes as i64),
+                                Value::Int(d.epoch as i64),
+                            ]
+                        })
+                        .collect();
+                    out.push_str(&self.render_table_rows(
+                        &cols,
+                        &rows,
+                        interactive,
+                        started.elapsed().as_secs_f64() * 1000.0,
+                    ));
+                    Ok(false)
                 }
-                false
-            }
-            "\\use" | "\\c" => self.switch_database(arg, out),
-            "\\dt" => {
-                match self.backend.list_tables() {
-                    Ok(mut tables) => {
-                        self.cached_tables = tables.clone();
-                        if !arg.is_empty() {
-                            let pat = arg.to_ascii_lowercase();
-                            tables.retain(|t| t.to_ascii_lowercase().contains(&pat));
-                        }
-                        let cols = vec!["table".into()];
-                        let rows: Vec<Vec<Value>> =
-                            tables.into_iter().map(|t| vec![Value::Text(t)]).collect();
-                        out.push_str(&render_result_rows(
-                            &cols,
-                            &rows,
-                            self.opts.format,
-                            self.opts.use_color && interactive,
-                            self.opts.term_cols,
-                        ));
+                Err(e) => Err(e.to_string()),
+            },
+            "\\use" | "\\c" => Ok(self.switch_database(arg, out)),
+            "\\dt" => match self.backend.list_tables() {
+                Ok(mut tables) => {
+                    self.cached_tables = tables.clone();
+                    if !arg.is_empty() {
+                        let pat = arg.to_ascii_lowercase();
+                        tables.retain(|t| t.to_ascii_lowercase().contains(&pat));
                     }
-                    Err(e) => {
-                        let _ = writeln!(out, "ERROR: {e}");
-                    }
+                    let cols = vec!["table".into()];
+                    let rows: Vec<Vec<Value>> =
+                        tables.into_iter().map(|t| vec![Value::Text(t)]).collect();
+                    out.push_str(&self.render_table_rows(
+                        &cols,
+                        &rows,
+                        interactive,
+                        started.elapsed().as_secs_f64() * 1000.0,
+                    ));
+                    Ok(false)
                 }
-                false
-            }
+                Err(e) => Err(e.to_string()),
+            },
             "\\d" => {
                 if arg.is_empty() {
+                    if self.opts.format == OutputFormat::Ai {
+                        return Err("usage: \\d <table>".to_string());
+                    }
                     let _ = writeln!(out, "Usage: \\d <table>");
-                    return false;
+                    return Ok(false);
                 }
                 match self.backend.describe_table(arg) {
                     Ok(info) => {
@@ -950,7 +1085,11 @@ impl ShellSession {
                                 } else {
                                     ""
                                 };
-                                let extra = if c.auto_increment { "AUTO_INCREMENT" } else { "" };
+                                let extra = if c.auto_increment {
+                                    "AUTO_INCREMENT"
+                                } else {
+                                    ""
+                                };
                                 vec![
                                     Value::Text(c.name),
                                     Value::Text(c.data_type),
@@ -960,19 +1099,16 @@ impl ShellSession {
                                 ]
                             })
                             .collect();
-                        out.push_str(&render_result_rows(
+                        out.push_str(&self.render_table_rows(
                             &cols,
                             &rows,
-                            self.opts.format,
-                            self.opts.use_color && interactive,
-                            self.opts.term_cols,
+                            interactive,
+                            started.elapsed().as_secs_f64() * 1000.0,
                         ));
+                        Ok(false)
                     }
-                    Err(e) => {
-                        let _ = writeln!(out, "ERROR: {e}");
-                    }
+                    Err(e) => Err(e.to_string()),
                 }
-                false
             }
             "\\x" => {
                 self.opts.format = if self.opts.format == OutputFormat::Expanded {
@@ -994,7 +1130,7 @@ impl ShellSession {
                     },
                     self.opts.format.as_str()
                 );
-                false
+                Ok(false)
             }
             "\\format" => {
                 if arg.is_empty() {
@@ -1005,10 +1141,10 @@ impl ShellSession {
                 } else {
                     let _ = writeln!(
                         out,
-                        "Unknown format '{arg}'. Choose: box|ascii|expanded|csv|tsv|json|ndjson"
+                        "Unknown format '{arg}'. Choose: box|ascii|expanded|csv|tsv|json|ndjson|ai"
                     );
                 }
-                false
+                Ok(false)
             }
             "\\timing" => {
                 self.opts.show_timing = !self.opts.show_timing;
@@ -1017,7 +1153,7 @@ impl ShellSession {
                     "Timing is {}.",
                     if self.opts.show_timing { "on" } else { "off" }
                 );
-                false
+                Ok(false)
             }
             "\\color" => {
                 self.opts.use_color = match arg.to_ascii_lowercase().as_str() {
@@ -1026,7 +1162,7 @@ impl ShellSession {
                     "" => !self.opts.use_color,
                     _ => {
                         let _ = writeln!(out, "Usage: \\color [on|off]");
-                        return false;
+                        return Ok(false);
                     }
                 };
                 let _ = writeln!(
@@ -1034,11 +1170,14 @@ impl ShellSession {
                     "ANSI color is {}.",
                     if self.opts.use_color { "on" } else { "off" }
                 );
-                false
+                Ok(false)
             }
             "\\status" => {
                 let mut rows: Vec<Vec<Value>> = vec![
-                    vec![Value::Text("endpoint".into()), Value::Text(self.backend.endpoint_label())],
+                    vec![
+                        Value::Text("endpoint".into()),
+                        Value::Text(self.backend.endpoint_label()),
+                    ],
                     vec![
                         Value::Text("active_db".into()),
                         Value::Text(self.backend.active_db().unwrap_or("(none)").to_string()),
@@ -1067,8 +1206,14 @@ impl ShellSession {
                 }
                 match self.backend.server_status() {
                     Ok(Some(st)) => {
-                        rows.push(vec![Value::Text("server_version".into()), Value::Text(st.version)]);
-                        rows.push(vec![Value::Text("uptime_secs".into()), Value::Int(st.uptime_secs as i64)]);
+                        rows.push(vec![
+                            Value::Text("server_version".into()),
+                            Value::Text(st.version),
+                        ]);
+                        rows.push(vec![
+                            Value::Text("uptime_secs".into()),
+                            Value::Int(st.uptime_secs as i64),
+                        ]);
                         rows.push(vec![
                             Value::Text("buffer_pool".into()),
                             Value::Text(format!(
@@ -1102,59 +1247,60 @@ impl ShellSession {
                         ]);
                     }
                     Err(e) => {
-                        rows.push(vec![Value::Text("server_status_err".into()), Value::Text(e.to_string())]);
+                        rows.push(vec![
+                            Value::Text("server_status_err".into()),
+                            Value::Text(e.to_string()),
+                        ]);
                     }
                 }
                 let cols = vec!["metric".into(), "value".into()];
-                out.push_str(&render_result_rows(
+                out.push_str(&self.render_table_rows(
                     &cols,
                     &rows,
-                    self.opts.format,
-                    self.opts.use_color && interactive,
-                    self.opts.term_cols,
+                    interactive,
+                    started.elapsed().as_secs_f64() * 1000.0,
                 ));
-                false
+                Ok(false)
             }
             "\\explain" => {
                 if arg.is_empty() {
+                    if self.opts.format == OutputFormat::Ai {
+                        return Err("usage: \\explain <SELECT ...>".to_string());
+                    }
                     let _ = writeln!(out, "Usage: \\explain <SELECT ...>");
-                    return false;
+                    return Ok(false);
                 }
                 let stmt = ParsedStatement {
                     sql: format!("EXPLAIN {arg}"),
                     expanded: false,
                 };
-                if let Err(e) = self.execute_statement(&stmt, out, interactive) {
-                    let _ = writeln!(out, "ERROR: {e}");
-                }
-                false
+                self.execute_statement(&stmt, out, interactive)
+                    .map_err(|e| e.to_string())?;
+                Ok(false)
             }
             "\\i" => {
                 if !self.opts.allow_file_io {
-                    let _ = writeln!(out, "ERROR: \\i file input is disabled in gateway mode.");
-                    return false;
+                    return Err("\\i file input is disabled in gateway mode.".to_string());
                 }
                 if arg.is_empty() {
+                    if self.opts.format == OutputFormat::Ai {
+                        return Err("usage: \\i <script.sql>".to_string());
+                    }
                     let _ = writeln!(out, "Usage: \\i <script.sql>");
-                    return false;
+                    return Ok(false);
                 }
                 match std::fs::read_to_string(arg) {
                     Ok(script) => match self.execute_batch(&script) {
                         Ok(res) => out.push_str(&res),
-                        Err(e) => {
-                            let _ = writeln!(out, "ERROR: {e}");
-                        }
+                        Err(e) => return Err(e.to_string()),
                     },
-                    Err(e) => {
-                        let _ = writeln!(out, "ERROR reading '{arg}': {e}");
-                    }
+                    Err(e) => return Err(format!("reading '{arg}': {e}")),
                 }
-                false
+                Ok(false)
             }
             "\\o" => {
                 if !self.opts.allow_file_io {
-                    let _ = writeln!(out, "ERROR: \\o file output is disabled in gateway mode.");
-                    return false;
+                    return Err("\\o file output is disabled in gateway mode.".to_string());
                 }
                 if arg.is_empty() {
                     self.tee_path = None;
@@ -1163,19 +1309,26 @@ impl ShellSession {
                     self.tee_path = Some(PathBuf::from(arg));
                     let _ = writeln!(out, "Writing query output atomically to '{arg}'.");
                 }
-                false
+                Ok(false)
             }
             "\\export" => {
                 if !self.opts.allow_file_io {
-                    let _ = writeln!(out, "ERROR: \\export file output is disabled in gateway mode.");
-                    return false;
+                    return Err("\\export file output is disabled in gateway mode.".to_string());
                 }
                 let mut parts = arg.splitn(2, char::is_whitespace);
                 let path_str = parts.next().unwrap_or("").trim();
                 let sql = parts.next().unwrap_or("").trim();
                 if path_str.is_empty() || sql.is_empty() {
-                    let _ = writeln!(out, "Usage: \\export <file.csv|tsv|json|ndjson> <SELECT ...>");
-                    return false;
+                    if self.opts.format == OutputFormat::Ai {
+                        return Err(
+                            "usage: \\export <file.csv|tsv|json|ndjson> <SELECT ...>".to_string()
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "Usage: \\export <file.csv|tsv|json|ndjson> <SELECT ...>"
+                    );
+                    return Ok(false);
                 }
                 let path = PathBuf::from(path_str);
                 let fmt = match path
@@ -1191,13 +1344,8 @@ impl ShellSession {
                 };
                 match self.backend.execute_sql(sql) {
                     Ok(QueryOutcome::Rows { columns, rows }) => {
-                        let rendered = render_result_rows(
-                            &columns,
-                            &rows,
-                            fmt,
-                            false,
-                            self.opts.term_cols,
-                        );
+                        let rendered =
+                            render_result_rows(&columns, &rows, fmt, false, self.opts.term_cols);
                         let row_count = rows.len();
                         match dinkydb_sec::atomic_write_file(&path, rendered.as_bytes(), 0o644) {
                             Ok(()) => {
@@ -1208,31 +1356,27 @@ impl ShellSession {
                                     path.display()
                                 );
                             }
-                            Err(e) => {
-                                let _ = writeln!(out, "ERROR writing '{}': {e}", path.display());
-                            }
+                            Err(e) => return Err(format!("writing '{}': {e}", path.display())),
                         }
                     }
-                    Ok(_) => {
-                        let _ = writeln!(out, "ERROR: \\export requires a query returning rows.");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(out, "ERROR: {e}");
-                    }
+                    Ok(_) => return Err("\\export requires a query returning rows.".to_string()),
+                    Err(e) => return Err(e.to_string()),
                 }
-                false
+                Ok(false)
             }
             "\\import" => {
                 if !self.opts.allow_file_io {
-                    let _ = writeln!(out, "ERROR: \\import file input is disabled in gateway mode.");
-                    return false;
+                    return Err("\\import file input is disabled in gateway mode.".to_string());
                 }
                 let mut parts = arg.splitn(2, char::is_whitespace);
                 let table = parts.next().unwrap_or("").trim();
                 let path_str = parts.next().unwrap_or("").trim();
                 if table.is_empty() || path_str.is_empty() {
+                    if self.opts.format == OutputFormat::Ai {
+                        return Err("usage: \\import <table> <file.csv|tsv>".to_string());
+                    }
                     let _ = writeln!(out, "Usage: \\import <table> <file.csv|tsv>");
-                    return false;
+                    return Ok(false);
                 }
                 let delim = if path_str.to_ascii_lowercase().ends_with(".tsv") {
                     b'\t'
@@ -1243,8 +1387,7 @@ impl ShellSession {
                     Ok(raw) => {
                         let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
                         let Some(header) = lines.next() else {
-                            let _ = writeln!(out, "ERROR: '{path_str}' is empty.");
-                            return false;
+                            return Err(format!("'{path_str}' is empty."));
                         };
                         let cols = split_delimited_line(header, delim);
                         let q_tbl = format!("\"{}\"", table.replace('"', "\"\""));
@@ -1259,12 +1402,16 @@ impl ShellSession {
                         for line in lines {
                             batch.push(split_delimited_line(line, delim));
                             if batch.len() >= 100 {
-                                match exec_import_batch(&mut self.backend, &q_tbl, &col_list, &batch) {
+                                match exec_import_batch(
+                                    &mut self.backend,
+                                    &q_tbl,
+                                    &col_list,
+                                    &batch,
+                                ) {
                                     Ok(n) => imported += n,
                                     Err(e) => {
                                         let _ = self.backend.execute_sql("ROLLBACK;");
-                                        let _ = writeln!(out, "ERROR importing '{path_str}': {e}");
-                                        return false;
+                                        return Err(format!("importing '{path_str}': {e}"));
                                     }
                                 }
                                 batch.clear();
@@ -1275,32 +1422,31 @@ impl ShellSession {
                                 Ok(n) => imported += n,
                                 Err(e) => {
                                     let _ = self.backend.execute_sql("ROLLBACK;");
-                                    let _ = writeln!(out, "ERROR importing '{path_str}': {e}");
-                                    return false;
+                                    return Err(format!("importing '{path_str}': {e}"));
                                 }
                             }
                         }
                         if let Err(e) = self.backend.execute_sql("COMMIT;") {
-                            let _ = writeln!(out, "ERROR committing import: {e}");
-                        } else {
-                            let _ = writeln!(out, "Imported {imported} row(s) into {table}.");
+                            return Err(format!("committing import: {e}"));
                         }
+                        let _ = writeln!(out, "Imported {imported} row(s) into {table}.");
                     }
-                    Err(e) => {
-                        let _ = writeln!(out, "ERROR reading '{path_str}': {e}");
-                    }
+                    Err(e) => return Err(format!("reading '{path_str}': {e}")),
                 }
-                false
+                Ok(false)
             }
             "\\clear" => {
                 if interactive {
                     out.push_str("\x1b[2J\x1b[H");
                 }
-                false
+                Ok(false)
             }
             _ => {
+                if self.opts.format == OutputFormat::Ai {
+                    return Err(format!("unknown meta-command '{cmd}'"));
+                }
                 let _ = writeln!(out, "Unknown command '{cmd}'. Type '\\?' for help.");
-                false
+                Ok(false)
             }
         }
     }
@@ -1447,10 +1593,8 @@ mod tests {
 
     #[test]
     fn interactive_session_runs_sql_and_meta_on_local_db() {
-        let tmp = std::env::temp_dir().join(format!(
-            "dinky_shell_test_{}.dinky",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("dinky_shell_test_{}.dinky", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let backend = ShellBackend::connect(&ConnectTarget::LocalFile { path: tmp.clone() })
             .expect("open local dinky");
@@ -1482,6 +1626,72 @@ mod tests {
 
         let tick5 = shell.feed_input(b"\\q\r");
         assert!(tick5.should_exit);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("dinky.wal"));
+    }
+
+    #[test]
+    fn batch_ai_format_emits_header_tsv_omitted_and_zero_row_receipts() {
+        let tmp =
+            std::env::temp_dir().join(format!("dinky_shell_ai_test_{}.dinky", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let backend = ShellBackend::connect(&ConnectTarget::LocalFile { path: tmp.clone() })
+            .expect("open local dinky");
+        let mut shell = ShellSession::new(
+            backend,
+            ShellOptions {
+                format: OutputFormat::Ai,
+                use_color: false,
+                show_timing: false,
+                ..ShellOptions::default()
+            },
+        )
+        .with_ai_top(2);
+
+        let ddl = shell
+            .execute_batch("CREATE TABLE items (id INT PRIMARY KEY, label TEXT);")
+            .unwrap();
+        assert!(ddl.starts_with("@dinky-client "), "got: {ddl}");
+
+        let empty = shell.execute_batch("SELECT id, label FROM items;").unwrap();
+        assert!(
+            empty.starts_with("@dinky-client rows=0 cols=2 ms="),
+            "got: {empty}"
+        );
+        assert_eq!(empty.lines().count(), 1);
+
+        let ins = shell
+            .execute_batch("INSERT INTO items VALUES (1, 'a\tb\nc'), (2, NULL), (3, 'third');")
+            .unwrap();
+        assert!(ins.starts_with("@dinky-client affected=3 "), "got: {ins}");
+
+        let sel = shell
+            .execute_batch("SELECT id, label FROM items ORDER BY id;")
+            .unwrap();
+        let lines: Vec<&str> = sel.lines().collect();
+        assert!(lines[0].starts_with("@dinky-client rows=3 cols=2 ms="));
+        assert_eq!(lines[1], "#rows[2/3]\tid\tlabel");
+        assert_eq!(lines[2], "1\ta b c");
+        assert_eq!(lines[3], "2\t-");
+        assert_eq!(lines[4], "> omitted=1 next=\"--top 3\"");
+        assert!(!sel.contains('\x1b'));
+
+        // Meta-command `\dt` also emits `--ai` TSV format.
+        let dt = shell.execute_batch("\\dt").unwrap();
+        assert!(dt.starts_with("@dinky-client rows=1 cols=1 ms="));
+        assert!(dt.contains("#rows[1/1]\ttable\nitems\n"));
+
+        // `--top 0` disables capping.
+        shell.set_ai_top(0);
+        let all = shell
+            .execute_batch("SELECT id, label FROM items ORDER BY id;")
+            .unwrap();
+        assert!(all.contains("#rows[3/3]\tid\tlabel"));
+        assert!(!all.contains("> omitted="));
+
+        // Unknown meta-command fails cleanly in `--ai` mode.
+        assert!(shell.execute_batch("\\bogus").is_err());
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("dinky.wal"));

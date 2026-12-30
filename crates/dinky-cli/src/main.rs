@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod ai;
 mod dump;
 mod extra;
 mod kb;
@@ -80,55 +81,7 @@ fn main() -> ExitCode {
         Some("diff") => extra::run_diff(&args[1..]),
         Some("top") => extra::run_top(&args[1..]),
         Some("bench") => extra::run_bench(&args[1..]),
-        Some("exec") => {
-            let (Some(path), Some(sql)) = (args.get(1), args.get(2)) else {
-                eprintln!("usage: dinky exec <path.dinky> \"<SQL>\"");
-                return ExitCode::FAILURE;
-            };
-            let cfg = DinkyConfig::for_profile(NamedProfile::HtapFast);
-            let db = match Database::open(path, cfg) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let engine = db.query_engine();
-            match engine.execute_sql(sql) {
-                Ok(ExecResult::Rows { columns, rows }) => {
-                    println!("{}", columns.join(" | "));
-                    for row in rows {
-                        let rendered: Vec<String> = row.iter().map(|v| format!("{v:?}")).collect();
-                        println!("{}", rendered.join(" | "));
-                    }
-                    ExitCode::SUCCESS
-                }
-                Ok(ExecResult::Affected { count, returning }) => {
-                    println!("affected: {count}");
-                    if let Some((cols, rows)) = returning {
-                        println!("{}", cols.join(" | "));
-                        for row in rows {
-                            let rendered: Vec<String> =
-                                row.iter().map(|v| format!("{v:?}")).collect();
-                            println!("{}", rendered.join(" | "));
-                        }
-                    }
-                    ExitCode::SUCCESS
-                }
-                Ok(ExecResult::Explain(plan)) => {
-                    println!("{plan}");
-                    ExitCode::SUCCESS
-                }
-                Ok(ExecResult::Ok(msg)) => {
-                    println!("{msg}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("sql error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Some("exec") => run_exec(&args[1..]),
         Some("admin") => ops::run_admin(&args[1..]),
         Some("check") | Some("verify") => ops::run_check(&args[1..]),
         Some("dump") => dump::run_dump(&args[1..]),
@@ -144,27 +97,31 @@ fn main() -> ExitCode {
             println!("  dinky --version | -V");
             println!("  dinky about");
             println!("  dinky init <path.dinky> [--config <dinkydb.toml>]");
-            println!("  dinky inspect <path.dinky> [--deep] [--json]");
-            println!("  dinky check <path.dinky> [--json] [--quiet]");
+            println!("  dinky inspect <path.dinky> [--deep] [--json | --ai] [--top <N>]");
+            println!("  dinky check <path.dinky> [--json | --ai] [--quiet] [--top <N>]");
             println!("  dinky vacuum <path.dinky> [--into <dst.dinky>] [--json]");
-            println!("  dinky analyze <path.dinky> [table] [--json]");
+            println!("  dinky analyze <path.dinky> [table] [--json | --ai]");
             println!("  dinky kms <tpm-status|status|init|rekey> ...");
-            println!("  dinky wal <inspect|checkpoint> <path.dinky> [--json]");
-            println!("  dinky diff <left.dinky> <right.dinky> [--table <T>] [--json]");
-            println!("  dinky top [-h <HOST>] [-P <PORT>] [-S <SOCK>] [--once] [--json]");
-            println!("  dinky bench [--rows <N>] [--reads <N>] [--path <file.dinky>] [--json]");
+            println!("  dinky wal <inspect|checkpoint> <path.dinky> [--json | --ai]");
+            println!(
+                "  dinky diff <left.dinky> <right.dinky> [--table <T>] [--json | --ai] [--top <N>]"
+            );
+            println!("  dinky top [-h <HOST>] [-P <PORT>] [-S <SOCK>] [--once] [--json | --ai] [--top <N>]");
+            println!(
+                "  dinky bench [--rows <N>] [--reads <N>] [--path <file.dinky>] [--json | --ai]"
+            );
             println!("  dinky completions <bash|zsh|fish|powershell>");
-            println!("  dinky exec <path.dinky> \"<SQL>\"");
+            println!("  dinky exec <path.dinky> \"<SQL>\" [--ai] [--top <N>]");
             println!("  dinky backup <src.dinky> <dst.dinky>");
             println!("  dinky dump (<path.dinky> | -h <HOST> -D <DB>) [--schema-only|--data-only] [--table <T>] [-o <file.sql[.zst]>]");
             println!("  dinky restore (<path.dinky> | -h <HOST> -D <DB>) [--format sql|csv|tsv|ndjson] [--table <T>] <in_file | ->");
-            println!("  dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [--json] <ping|status|databases|stats|checkpoint|vacuum|analyze>");
+            println!("  dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [--json | --ai] [--top <N>] <ping|status|databases|stats|checkpoint|vacuum|analyze>");
             println!(
                 "  dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]"
             );
             println!("  dinky serve-rpc <path.dinky> --socket <path.sock>");
             println!(
-                "  dinky kb [--source <DIR>]... [--index <kb.dinky>] <index|search|tags|peek|get|refs|stale|status>"
+                "  dinky kb [--source <DIR>]... [--index <kb.dinky>] [--ai] [--top <N>] <index|search|tags|peek|get|refs|stale|status>"
             );
             #[cfg(feature = "legacy-file-import")]
             {
@@ -178,6 +135,155 @@ fn main() -> ExitCode {
                 );
             }
             ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_exec(args: &[String]) -> ExitCode {
+    let usage = "usage: dinky exec <path.dinky> \"<SQL>\" [--ai] [--top <N>]";
+    let mut path_arg: Option<String> = None;
+    let mut sql_arg: Option<String> = None;
+    let mut ai_out = false;
+    let mut json_out = false;
+    let mut top = ai::DEFAULT_TOP;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--top" => {
+                match ai::parse_top_arg(args.get(i + 1)) {
+                    Ok(n) => top = n,
+                    Err(msg) => {
+                        if ai_out || args.iter().any(|a| a == "--ai") {
+                            ai::print_err(&msg, None);
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "-h" | "--help" => {
+                println!("{usage}");
+                return ExitCode::SUCCESS;
+            }
+            other if path_arg.is_none() && !other.starts_with('-') => {
+                path_arg = Some(other.to_string());
+                i += 1;
+            }
+            other if path_arg.is_some() && sql_arg.is_none() => {
+                sql_arg = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                if ai_out || args.iter().any(|a| a == "--ai") {
+                    ai::print_err(&format!("unexpected argument '{other}'"), Some(usage));
+                } else {
+                    eprintln!("error: unexpected argument '{other}'\n{usage}");
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+    if json_out {
+        eprintln!("error: --json is not supported on 'dinky exec' (use --ai or dinky-client --format json)");
+        return ExitCode::FAILURE;
+    }
+
+    let (Some(path), Some(sql)) = (path_arg, sql_arg) else {
+        if ai_out {
+            ai::print_err("missing <path.dinky> or <SQL>", Some(usage));
+        } else {
+            eprintln!("{usage}");
+        }
+        return ExitCode::FAILURE;
+    };
+
+    let t0 = std::time::Instant::now();
+    let cfg = DinkyConfig::for_profile(NamedProfile::HtapFast);
+    let db = match Database::open(&path, cfg) {
+        Ok(d) => d,
+        Err(e) => {
+            if ai_out {
+                ai::print_err(&format!("open failed: {e}"), None);
+            } else {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let engine = db.query_engine();
+    match engine.execute_sql(&sql) {
+        Ok(ExecResult::Rows { columns, rows }) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ai_out {
+                print!("{}", ai::render_exec_rows(&columns, &rows, top, ms));
+            } else {
+                println!("{}", columns.join(" | "));
+                for row in rows {
+                    let rendered: Vec<String> = row.iter().map(|v| format!("{v:?}")).collect();
+                    println!("{}", rendered.join(" | "));
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(ExecResult::Affected { count, returning }) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ai_out {
+                print!(
+                    "{}",
+                    ai::render_exec_affected(count, returning.as_ref(), top, ms)
+                );
+            } else {
+                println!("affected: {count}");
+                if let Some((cols, rows)) = returning {
+                    println!("{}", cols.join(" | "));
+                    for row in rows {
+                        let rendered: Vec<String> = row.iter().map(|v| format!("{v:?}")).collect();
+                        println!("{}", rendered.join(" | "));
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(ExecResult::Explain(plan)) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ai_out {
+                print!("{}", ai::render_exec_explain(&plan, top, ms));
+            } else {
+                println!("{plan}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(ExecResult::Ok(msg)) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ai_out {
+                print!("{}", ai::render_exec_ok(&msg, ms));
+            } else {
+                println!("{msg}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if ai_out {
+                ai::print_err(&format!("sql error: {e}"), None);
+            } else {
+                eprintln!("sql error: {e}");
+            }
+            ExitCode::FAILURE
         }
     }
 }

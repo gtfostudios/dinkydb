@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,6 +16,7 @@ use dinkydb::{
 use dinkydb_sync::DEFAULT_TPM_DEVICE;
 use serde::Serialize;
 
+use crate::ai;
 use crate::dump::quote_ident;
 use crate::ops::{check_database_file, encode_hex, read_password_file, sibling_wal_path};
 
@@ -107,9 +109,7 @@ pub fn run_vacuum(args: &[String]) -> ExitCode {
 
     match db.vacuum() {
         Ok((old_bytes, new_bytes)) => {
-            let after_bytes = fs::metadata(&db_path)
-                .map(|m| m.len())
-                .unwrap_or(new_bytes);
+            let after_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(new_bytes);
             let saved_bytes = old_bytes.saturating_sub(after_bytes);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             if json_out {
@@ -143,29 +143,68 @@ pub fn run_vacuum(args: &[String]) -> ExitCode {
 // ============================================================================
 
 pub fn run_analyze(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky analyze <path.dinky> [table] [--json]";
+    let usage = "usage: dinky analyze <path.dinky> [table] [--json | --ai]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let mut path_arg: Option<PathBuf> = None;
     let mut table_arg: Option<String> = None;
     let mut json_out = false;
+    let mut ai_out = false;
 
-    for arg in args {
-        match arg.as_str() {
-            "--json" => json_out = true,
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                if let Err(msg) = ai::parse_top_arg(args.get(i + 1)) {
+                    if wants_ai {
+                        ai::print_err(&msg, None);
+                    } else {
+                        eprintln!("error: {msg}");
+                    }
+                    return ExitCode::FAILURE;
+                }
+                i += 2;
+            }
             "-h" | "--help" => {
                 println!("{usage}");
                 return ExitCode::SUCCESS;
             }
-            s if !s.starts_with('-') && path_arg.is_none() => path_arg = Some(PathBuf::from(s)),
-            s if !s.starts_with('-') && table_arg.is_none() => table_arg = Some(s.to_string()),
+            s if !s.starts_with('-') && path_arg.is_none() => {
+                path_arg = Some(PathBuf::from(s));
+                i += 1;
+            }
+            s if !s.starts_with('-') && table_arg.is_none() => {
+                table_arg = Some(s.to_string());
+                i += 1;
+            }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), Some(usage));
+                } else {
+                    eprintln!("error: unexpected argument '{other}'\n{usage}");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let Some(db_path) = path_arg else {
-        eprintln!("{usage}");
+        if ai_out {
+            ai::print_err("missing <path.dinky>", Some(usage));
+        } else {
+            eprintln!("{usage}");
+        }
         return ExitCode::FAILURE;
     };
 
@@ -173,7 +212,11 @@ pub fn run_analyze(args: &[String]) -> ExitCode {
     let db = match Database::open(&db_path, DinkyConfig::for_profile(NamedProfile::HtapFast)) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("analyze error: {e}");
+            if ai_out {
+                ai::print_err(&format!("analyze error: {e}"), None);
+            } else {
+                eprintln!("analyze error: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -183,12 +226,23 @@ pub fn run_analyze(args: &[String]) -> ExitCode {
     };
     let qe = db.query_engine();
     if let Err(e) = qe.execute_sql(&sql) {
-        eprintln!("analyze error: {e}");
+        if ai_out {
+            ai::print_err(&format!("analyze error: {e}"), None);
+        } else {
+            eprintln!("analyze error: {e}");
+        }
         return ExitCode::FAILURE;
     }
     let _ = db.checkpoint();
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if json_out {
+    if ai_out {
+        println!(
+            "@dinky cmd=analyze ok=true file={} table={} ms={}",
+            ai::sanitize_ai_path_scalar(&db_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+            ai::sanitize_ai_scalar(table_arg.as_deref().unwrap_or(""), 64),
+            ai::format_f64_2(ms)
+        );
+    } else if json_out {
         println!(
             "{}",
             serde_json::json!({
@@ -225,29 +279,72 @@ struct TableInspectStat {
 }
 
 pub fn run_inspect(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky inspect <path.dinky> [--deep] [--json]";
+    let usage = "usage: dinky inspect <path.dinky> [--deep] [--json | --ai] [--top <N>]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let mut path_arg: Option<PathBuf> = None;
     let mut deep = false;
     let mut json_out = false;
+    let mut ai_out = false;
+    let mut top = ai::DEFAULT_TOP;
 
-    for arg in args {
-        match arg.as_str() {
-            "--deep" => deep = true,
-            "--json" => json_out = true,
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--deep" => {
+                deep = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                match ai::parse_top_arg(args.get(i + 1)) {
+                    Ok(n) => top = n,
+                    Err(msg) => {
+                        if wants_ai {
+                            ai::print_err(&msg, None);
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             "-h" | "--help" => {
                 println!("{usage}");
                 return ExitCode::SUCCESS;
             }
-            s if !s.starts_with('-') && path_arg.is_none() => path_arg = Some(PathBuf::from(s)),
+            s if !s.starts_with('-') && path_arg.is_none() => {
+                path_arg = Some(PathBuf::from(s));
+                i += 1;
+            }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), Some(usage));
+                } else {
+                    eprintln!("error: unexpected argument '{other}'\n{usage}");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let Some(db_path) = path_arg else {
-        eprintln!("{usage}");
+        if ai_out {
+            ai::print_err("missing <path.dinky>", Some(usage));
+        } else {
+            eprintln!("{usage}");
+        }
         return ExitCode::FAILURE;
     };
 
@@ -258,14 +355,19 @@ pub fn run_inspect(args: &[String]) -> ExitCode {
         .map(|m| m.len())
         .unwrap_or(0);
 
-    let db = match Database::open_read_only(&db_path, DinkyConfig::for_profile(NamedProfile::EdgeFlash))
-    {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("inspect error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let db =
+        match Database::open_read_only(&db_path, DinkyConfig::for_profile(NamedProfile::EdgeFlash))
+        {
+            Ok(d) => d,
+            Err(e) => {
+                if ai_out {
+                    ai::print_err(&format!("inspect error: {e}"), None);
+                } else {
+                    eprintln!("inspect error: {e}");
+                }
+                return ExitCode::FAILURE;
+            }
+        };
     let sb = db.superblock();
     let tables = db.table_names();
     let catalog = db.catalog_snapshot();
@@ -285,10 +387,7 @@ pub fn run_inspect(args: &[String]) -> ExitCode {
                     value_bytes += v.len() as u64;
                 }
             }
-            let columns = catalog
-                .get_table(tbl)
-                .map(|t| t.columns.len())
-                .unwrap_or(0);
+            let columns = catalog.get_table(tbl).map(|t| t.columns.len()).unwrap_or(0);
             table_stats.push(TableInspectStat {
                 name: tbl.clone(),
                 rows,
@@ -303,7 +402,65 @@ pub fn run_inspect(args: &[String]) -> ExitCode {
         None
     };
 
-    if json_out {
+    if ai_out {
+        let merkle_hex = encode_hex(&sb.merkle_root);
+        let merkle_short = &merkle_hex[..16.min(merkle_hex.len())];
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "@dinky cmd=inspect file={} ver={} page_b={} epoch={} iso={:?} file_kib={} wal_kib={} kms={} tables={} deep={} merkle={}",
+            ai::sanitize_ai_path_scalar(&db_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+            sb.format_version,
+            sb.page_size,
+            sb.epoch,
+            sb.isolation,
+            ai::format_kib_1(file_bytes),
+            ai::format_kib_1(wal_bytes),
+            kms_present,
+            tables.len(),
+            deep,
+            merkle_short,
+        );
+        if let Some(ref chk) = deep_check {
+            let _ = write!(
+                out,
+                " pages={} corrupt={}",
+                chk.total_pages,
+                chk.corrupt_pages.len()
+            );
+        }
+        out.push('\n');
+
+        if deep && !table_stats.is_empty() {
+            let total = table_stats.len();
+            let shown = ai::effective_limit(top, total);
+            let _ = writeln!(
+                out,
+                "#tables[{shown}/{total}]\tname\tcols\trows\tkey_kib\tval_kib"
+            );
+            for ts in table_stats.iter().take(shown) {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    ai::sanitize_ai_cell(&ts.name, 64),
+                    ts.columns,
+                    ts.rows,
+                    ai::format_kib_1(ts.key_bytes),
+                    ai::format_kib_1(ts.value_bytes),
+                );
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        } else if !deep && !tables.is_empty() {
+            let total = tables.len();
+            let shown = ai::effective_limit(top, total);
+            let _ = writeln!(out, "#tables[{shown}/{total}]\tname");
+            for tbl in tables.iter().take(shown) {
+                let _ = writeln!(out, "{}", ai::sanitize_ai_cell(tbl, 64));
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total} | --deep"));
+        }
+        print!("{out}");
+    } else if json_out {
         println!(
             "{}",
             serde_json::json!({
@@ -419,7 +576,11 @@ fn run_kms_tpm_status(args: &[String]) -> ExitCode {
         println!(
             "tpm2 device {}: {}",
             device.display(),
-            if available { "available" } else { "unavailable" }
+            if available {
+                "available"
+            } else {
+                "unavailable"
+            }
         );
     }
     if available {
@@ -701,7 +862,8 @@ fn run_kms_rekey(args: &[String]) -> ExitCode {
 }
 
 fn load_32_byte_key(path: &Path) -> Result<[u8; 32], String> {
-    let raw = fs::read(path).map_err(|e| format!("failed reading key '{}': {e}", path.display()))?;
+    let raw =
+        fs::read(path).map_err(|e| format!("failed reading key '{}': {e}", path.display()))?;
     if raw.len() == 32 {
         let mut out = [0u8; 32];
         out.copy_from_slice(&raw);
@@ -737,7 +899,7 @@ pub fn run_completions(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let dinky_cmds = "about init inspect check verify exec backup dump restore load admin vacuum analyze kms wal diff branch top bench completions convert serve serve-rpc kb";
-    let client_opts = "-h --host -P --port -S --socket -D --database -p --password --password-file --file -e --execute -f --sql-file --format --no-color --no-timing --config -V --version --help";
+    let client_opts = "-h --host -P --port -S --socket -D --database -p --password --password-file --file -e --execute -f --script --format --ai --top --no-color --no-timing --config -V --version --help";
 
     match shell.to_ascii_lowercase().as_str() {
         "bash" => {
@@ -772,7 +934,7 @@ _dinky() {{
   _arguments '1:command:($cmds)' '*:file:_files'
 }}
 _dinky_client() {{
-  _arguments '(-h --host)'{{-h,--host}}'[Server host]:host:' '(-P --port)'{{-P,--port}}'[Server port]:port:' '(-S --socket)'{{-S,--socket}}'[Unix socket]:file:_files' '(-D --database)'{{-D,--database}}'[Database name]:db:' '--file[Local .dinky file]:file:_files' '(-e --execute)'{{-e,--execute}}'[Execute SQL]:sql:' '--format[Output format]:fmt:(box ascii expanded csv tsv json ndjson)' '*:arg:_files'
+  _arguments '(-h --host)'{{-h,--host}}'[Server host]:host:' '(-P --port)'{{-P,--port}}'[Server port]:port:' '(-S --socket)'{{-S,--socket}}'[Unix socket]:file:_files' '(-D --database)'{{-D,--database}}'[Database name]:db:' '--file[Local .dinky file]:file:_files' '(-e --execute)'{{-e,--execute}}'[Execute SQL]:sql:' '--format[Output format]:fmt:(box ascii expanded csv tsv json ndjson ai)' '--ai[Compact agent output]' '--top[Max AI rows]:n:' '*:arg:_files'
 }}
 compdef _dinky dinky
 compdef _dinky_client dinky-client"#
@@ -789,7 +951,9 @@ compdef _dinky_client dinky-client"#
             println!("complete -c dinky-client -s D -l database -d 'Database name' -r");
             println!("complete -c dinky-client -l file -d 'Embedded .dinky file' -r");
             println!("complete -c dinky-client -s e -l execute -d 'Execute SQL and exit' -r");
-            println!("complete -c dinky-client -l format -d 'Output format' -xa 'box ascii expanded csv tsv json ndjson'");
+            println!("complete -c dinky-client -l format -d 'Output format' -xa 'box ascii expanded csv tsv json ndjson ai'");
+            println!("complete -c dinky-client -l ai -d 'Compact agent TSV output'");
+            println!("complete -c dinky-client -l top -d 'Max rows in --ai mode' -r");
             ExitCode::SUCCESS
         }
         "powershell" | "pwsh" => {
@@ -807,7 +971,7 @@ compdef _dinky_client dinky-client"#
 }}
 Register-ArgumentCompleter -Native -CommandName dinky-client -ScriptBlock {{
   param($wordToComplete, $commandAst, $cursorPosition)
-  @('-h','--host','-P','--port','-D','--database','-p','--password','--password-file','--file','-e','--execute','--format','--no-color','--no-timing','--config','-V') |
+  @('-h','--host','-P','--port','-D','--database','-p','--password','--password-file','--file','-e','--execute','--format','--ai','--top','--no-color','--no-timing','--config','-V') |
     Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
       [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }}
@@ -835,8 +999,8 @@ mod tests {
         let snap_path = dir.join("snap.dinky");
 
         {
-            let db = Database::open(&db_path, DinkyConfig::for_profile(NamedProfile::HtapFast))
-                .unwrap();
+            let db =
+                Database::open(&db_path, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
             let qe = db.query_engine();
             qe.execute_sql("CREATE TABLE logs (id INT PRIMARY KEY, body TEXT);")
                 .unwrap();

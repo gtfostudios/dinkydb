@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,6 +16,8 @@ use dinkydb::{Database, DinkyConfig, DurabilityMode, NamedProfile};
 use dinkydb_search::Bm25Index;
 use dinkydb_sec::blake3_bytes;
 use serde::{Deserialize, Serialize};
+
+use crate::ai;
 
 const TBL_DOCS: &str = "kb_docs";
 const TBL_SECTIONS: &str = "kb_sections";
@@ -63,7 +66,16 @@ struct KbOptions {
     index_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
     default_ttl_days: i64,
+    ai_out: bool,
+    json_out: bool,
+    top_override: Option<usize>,
     rest: Vec<String>,
+}
+
+impl KbOptions {
+    fn effective_top(&self) -> usize {
+        self.top_override.unwrap_or(ai::DEFAULT_TOP)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -79,15 +91,35 @@ struct SyncStats {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let opts = match parse_options(args) {
         Ok(o) => o,
         Err(msg) => {
-            eprintln!("dinky kb: {msg}");
+            if wants_ai {
+                ai::print_err(&msg, None);
+            } else {
+                eprintln!("dinky kb: {msg}");
+            }
             return ExitCode::from(2);
         }
     };
 
+    if let Err(code) = ai::check_ai_json_conflict(opts.ai_out, opts.json_out) {
+        return code;
+    }
+    if opts.json_out {
+        eprintln!("dinky kb: --json is not supported on 'dinky kb' (use --ai)");
+        return ExitCode::from(2);
+    }
+
     if opts.rest.is_empty() || matches!(opts.rest[0].as_str(), "-h" | "--help" | "help") {
+        if opts.rest.is_empty() && opts.ai_out {
+            ai::print_err(
+                "missing kb subcommand",
+                Some("index|search|tags|peek|get|refs|stale|status"),
+            );
+            return ExitCode::from(2);
+        }
         print_usage();
         return if opts.rest.is_empty() {
             ExitCode::from(2)
@@ -97,16 +129,26 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     let Some(index_path) = opts.index_path.clone() else {
-        eprintln!(
-            "dinky kb: no index path configured (pass --index <kb.dinky> or set ZING_KB_INDEX)"
-        );
+        let msg = "no index path configured (pass --index <kb.dinky> or set ZING_KB_INDEX)";
+        if opts.ai_out {
+            ai::print_err(msg, None);
+        } else {
+            eprintln!("dinky kb: {msg}");
+        }
         return ExitCode::from(2);
     };
 
     let db = match open_kb_db(&index_path) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("dinky kb: failed to open {}: {e}", index_path.display());
+            if opts.ai_out {
+                ai::print_err(
+                    &format!("failed to open {}: {e}", index_path.display()),
+                    None,
+                );
+            } else {
+                eprintln!("dinky kb: failed to open {}: {e}", index_path.display());
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -115,70 +157,119 @@ pub fn run(args: &[String]) -> ExitCode {
     match opts.rest[0].as_str() {
         "index" => match sync_sources(&db, &opts.sources, opts.default_ttl_days) {
             Ok(st) => {
-                println!(
-                    "indexed {} docs ({} sections, {} tags) [added={}, updated={}, pruned={}, unchanged={}, checkpointed={}]",
-                    st.total_docs,
-                    st.total_sections,
-                    st.total_tags,
-                    st.added,
-                    st.updated,
-                    st.pruned,
-                    st.unchanged,
-                    st.checkpointed
-                );
+                if opts.ai_out {
+                    println!(
+                        "@dinky cmd=kb sub=index docs={} sections={} tags={} added={} updated={} pruned={} unchanged={} checkpointed={}",
+                        st.total_docs,
+                        st.total_sections,
+                        st.total_tags,
+                        st.added,
+                        st.updated,
+                        st.pruned,
+                        st.unchanged,
+                        st.checkpointed
+                    );
+                } else {
+                    println!(
+                        "indexed {} docs ({} sections, {} tags) [added={}, updated={}, pruned={}, unchanged={}, checkpointed={}]",
+                        st.total_docs,
+                        st.total_sections,
+                        st.total_tags,
+                        st.added,
+                        st.updated,
+                        st.pruned,
+                        st.unchanged,
+                        st.checkpointed
+                    );
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("dinky kb index: {e}");
+                if opts.ai_out {
+                    ai::print_err(&format!("kb index error: {e}"), None);
+                } else {
+                    eprintln!("dinky kb index: {e}");
+                }
                 ExitCode::FAILURE
             }
         },
         "status" => cmd_status(&db, &opts, &index_path),
         "tags" => {
             if let Err(e) = ensure_populated(&db, &opts.sources, opts.default_ttl_days) {
-                eprintln!("dinky kb: {e}");
+                if opts.ai_out {
+                    ai::print_err(&e, None);
+                } else {
+                    eprintln!("dinky kb: {e}");
+                }
                 return ExitCode::FAILURE;
             }
-            cmd_tags(&db)
+            cmd_tags(&db, &opts)
         }
         "search" => {
             if let Err(e) = ensure_populated(&db, &opts.sources, opts.default_ttl_days) {
-                eprintln!("dinky kb: {e}");
+                if opts.ai_out {
+                    ai::print_err(&e, None);
+                } else {
+                    eprintln!("dinky kb: {e}");
+                }
                 return ExitCode::FAILURE;
             }
-            cmd_search(&db, &opts.rest[1..], today)
+            cmd_search(&db, &opts.rest[1..], today, &opts)
         }
         "peek" => {
             if let Err(e) = ensure_populated(&db, &opts.sources, opts.default_ttl_days) {
-                eprintln!("dinky kb: {e}");
+                if opts.ai_out {
+                    ai::print_err(&e, None);
+                } else {
+                    eprintln!("dinky kb: {e}");
+                }
                 return ExitCode::FAILURE;
             }
-            cmd_peek(&db, &opts.rest[1..], today)
+            cmd_peek(&db, &opts.rest[1..], today, &opts)
         }
         "get" => {
             if let Err(e) = ensure_populated(&db, &opts.sources, opts.default_ttl_days) {
-                eprintln!("dinky kb: {e}");
+                if opts.ai_out {
+                    ai::print_err(&e, None);
+                } else {
+                    eprintln!("dinky kb: {e}");
+                }
                 return ExitCode::FAILURE;
             }
             cmd_get(&db, &opts.rest[1..], today)
         }
         "refs" => {
             if let Err(e) = ensure_populated(&db, &opts.sources, opts.default_ttl_days) {
-                eprintln!("dinky kb: {e}");
+                if opts.ai_out {
+                    ai::print_err(&e, None);
+                } else {
+                    eprintln!("dinky kb: {e}");
+                }
                 return ExitCode::FAILURE;
             }
-            cmd_refs(&db, &opts.rest[1..])
+            cmd_refs(&db, &opts.rest[1..], &opts)
         }
         "stale" => {
             if let Err(e) = ensure_populated(&db, &opts.sources, opts.default_ttl_days) {
-                eprintln!("dinky kb: {e}");
+                if opts.ai_out {
+                    ai::print_err(&e, None);
+                } else {
+                    eprintln!("dinky kb: {e}");
+                }
                 return ExitCode::FAILURE;
             }
-            cmd_stale(&db, &opts.rest[1..], today)
+            cmd_stale(&db, &opts.rest[1..], today, &opts)
         }
         other => {
-            eprintln!("dinky kb: unknown subcommand '{other}'");
-            print_usage();
+            if opts.ai_out {
+                ai::print_err(
+                    &format!("unknown kb subcommand '{other}'"),
+                    Some("index|search|tags|peek|get|refs|stale|status"),
+                );
+            } else {
+                eprintln!("dinky kb: unknown subcommand '{other}'");
+                print_usage();
+            }
             ExitCode::from(2)
         }
     }
@@ -188,7 +279,7 @@ fn print_usage() {
     eprintln!(
         "\
 USAGE:
-  dinky kb [--source <dir>]... [--index <kb.dinky>] [--config <kb.toml>] <subcommand> [args...]
+  dinky kb [--source <dir>]... [--index <kb.dinky>] [--config <kb.toml>] [--ai] [--top <N>] <subcommand> [args...]
 
 SUBCOMMANDS:
   index                                   Incrementally sync Markdown sources into kb.dinky
@@ -230,6 +321,19 @@ fn parse_options(args: &[String]) -> Result<KbOptions, String> {
                     .get(i + 1)
                     .ok_or_else(|| "--config requires a TOML file path".to_string())?;
                 opts.config_path = Some(expand_tilde(val));
+                i += 2;
+            }
+            "--ai" => {
+                opts.ai_out = true;
+                i += 1;
+            }
+            "--json" => {
+                opts.json_out = true;
+                i += 1;
+            }
+            "--top" => {
+                let n = ai::parse_top_arg(args.get(i + 1))?;
+                opts.top_override = Some(n);
                 i += 2;
             }
             other => {
@@ -716,12 +820,43 @@ fn cmd_status(db: &Database, opts: &KbOptions, index_path: &Path) -> ExitCode {
     let docs = match load_all_docs(db) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("dinky kb status: {e}");
+            if opts.ai_out {
+                ai::print_err(&format!("kb status error: {e}"), None);
+            } else {
+                eprintln!("dinky kb status: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
     let sections: usize = docs.iter().map(|d| d.section_count).sum();
     let size = fs::metadata(index_path).map(|m| m.len()).unwrap_or(0);
+    if opts.ai_out {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "@dinky cmd=kb sub=status mode=dinkydb index={} size_kib={} docs={} sections={} sources={}",
+            ai::sanitize_ai_path_scalar(&index_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+            ai::format_kib_1(size),
+            docs.len(),
+            sections,
+            opts.sources.len()
+        );
+        if !opts.sources.is_empty() {
+            let total = opts.sources.len();
+            let shown = ai::effective_limit(opts.effective_top(), total);
+            let _ = writeln!(out, "#sources[{shown}/{total}]\tpath");
+            for p in opts.sources.iter().take(shown) {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    ai::sanitize_ai_path(&p.display().to_string(), ai::DEFAULT_AI_PATH_CAP)
+                );
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        }
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
     println!("mode:    dinkydb ({} B)", size);
     println!("index:   {}", index_path.display());
     println!(
@@ -736,11 +871,15 @@ fn cmd_status(db: &Database, opts: &KbOptions, index_path: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_tags(db: &Database) -> ExitCode {
+fn cmd_tags(db: &Database, opts: &KbOptions) -> ExitCode {
     let docs = match load_all_docs(db) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("dinky kb tags: {e}");
+            if opts.ai_out {
+                ai::print_err(&format!("kb tags error: {e}"), None);
+            } else {
+                eprintln!("dinky kb tags: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -752,26 +891,58 @@ fn cmd_tags(db: &Database) -> ExitCode {
             *tags.entry(t.clone()).or_default() += 1;
         }
     }
-    println!("categories ({}):", cats.len());
     let mut cat_list: Vec<_> = cats.into_iter().collect();
     cat_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut tag_list: Vec<_> = tags.into_iter().collect();
+    tag_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    if opts.ai_out {
+        let top = opts.effective_top();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "@dinky cmd=kb sub=tags categories={} tags={}",
+            cat_list.len(),
+            tag_list.len()
+        );
+        if !cat_list.is_empty() {
+            let total = cat_list.len();
+            let shown = ai::effective_limit(top, total);
+            let _ = writeln!(out, "#categories[{shown}/{total}]\tcategory\tdocs");
+            for (c, n) in cat_list.iter().take(shown) {
+                let _ = writeln!(out, "{}\t{n}", ai::sanitize_ai_cell(c, 64));
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        }
+        if !tag_list.is_empty() {
+            let total = tag_list.len();
+            let shown = ai::effective_limit(top, total);
+            let _ = writeln!(out, "#tags[{shown}/{total}]\ttag\tdocs");
+            for (t, n) in tag_list.iter().take(shown) {
+                let _ = writeln!(out, "{}\t{n}", ai::sanitize_ai_cell(t, 64));
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        }
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+
+    println!("categories ({}):", cat_list.len());
     for (c, n) in cat_list {
         println!("  {c}: {n}");
     }
-    println!("tags ({}):", tags.len());
-    let mut tag_list: Vec<_> = tags.into_iter().collect();
-    tag_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    println!("tags ({}):", tag_list.len());
     for (t, n) in tag_list {
         println!("  {t}: {n}");
     }
     ExitCode::SUCCESS
 }
 
-fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
+fn cmd_search(db: &Database, args: &[String], today: i64, opts: &KbOptions) -> ExitCode {
     let mut tag_filter: Option<String> = None;
     let mut cat_filter: Option<String> = None;
     let mut os_filter: Option<String> = None;
-    let mut limit: usize = 10;
+    let mut limit_override: Option<usize> = None;
     let mut stale_only = false;
     let mut query_parts = Vec::new();
 
@@ -780,7 +951,11 @@ fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
         match args[i].as_str() {
             "--tag" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("dinky kb search: --tag requires a value");
+                    if opts.ai_out {
+                        ai::print_err("--tag requires a value", None);
+                    } else {
+                        eprintln!("dinky kb search: --tag requires a value");
+                    }
                     return ExitCode::from(2);
                 };
                 tag_filter = Some(v.to_ascii_lowercase());
@@ -788,7 +963,11 @@ fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
             }
             "--cat" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("dinky kb search: --cat requires a value");
+                    if opts.ai_out {
+                        ai::print_err("--cat requires a value", None);
+                    } else {
+                        eprintln!("dinky kb search: --cat requires a value");
+                    }
                     return ExitCode::from(2);
                 };
                 cat_filter = Some(v.to_ascii_lowercase());
@@ -796,7 +975,11 @@ fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
             }
             "--os" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("dinky kb search: --os requires a value");
+                    if opts.ai_out {
+                        ai::print_err("--os requires a value", None);
+                    } else {
+                        eprintln!("dinky kb search: --os requires a value");
+                    }
                     return ExitCode::from(2);
                 };
                 os_filter = Some(v.to_ascii_lowercase());
@@ -804,10 +987,14 @@ fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
             }
             "--limit" => {
                 let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
-                    eprintln!("dinky kb search: --limit requires a positive integer");
+                    if opts.ai_out {
+                        ai::print_err("--limit requires a positive integer", None);
+                    } else {
+                        eprintln!("dinky kb search: --limit requires a positive integer");
+                    }
                     return ExitCode::from(2);
                 };
-                limit = v.max(1);
+                limit_override = Some(v.max(1));
                 i += 2;
             }
             "--stale-only" => {
@@ -824,7 +1011,11 @@ fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
     let docs = match load_all_docs(db) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("dinky kb search: {e}");
+            if opts.ai_out {
+                ai::print_err(&format!("kb search error: {e}"), None);
+            } else {
+                eprintln!("dinky kb search: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -835,7 +1026,11 @@ fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
         let ids = match load_ids_for_prefix(db, TBL_TAGS, tag) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("dinky kb search: {e}");
+                if opts.ai_out {
+                    ai::print_err(&format!("kb search error: {e}"), None);
+                } else {
+                    eprintln!("dinky kb search: {e}");
+                }
                 return ExitCode::FAILURE;
             }
         };
@@ -845,7 +1040,11 @@ fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
         let ids = match load_ids_for_prefix(db, TBL_CATS, cat) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("dinky kb search: {e}");
+                if opts.ai_out {
+                    ai::print_err(&format!("kb search error: {e}"), None);
+                } else {
+                    eprintln!("dinky kb search: {e}");
+                }
                 return ExitCode::FAILURE;
             }
         };
@@ -872,12 +1071,19 @@ fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
         })
         .collect();
 
+    let query = query_parts.join(" ");
     if candidates.is_empty() {
-        println!("0 hits");
+        if opts.ai_out {
+            println!(
+                "@dinky cmd=kb sub=search query={} hits=0",
+                ai::sanitize_ai_scalar(&query, 64)
+            );
+        } else {
+            println!("0 hits");
+        }
         return ExitCode::SUCCESS;
     }
 
-    let query = query_parts.join(" ");
     let q_lower = query.to_ascii_lowercase();
 
     let scored: Vec<(f32, &DocRecord)> = if query.trim().is_empty() {
@@ -944,10 +1150,55 @@ fn cmd_search(db: &Database, args: &[String], today: i64) -> ExitCode {
     };
 
     if scored.is_empty() {
-        println!("0 hits for \"{query}\"");
+        if opts.ai_out {
+            println!(
+                "@dinky cmd=kb sub=search query={} hits=0",
+                ai::sanitize_ai_scalar(&query, 64)
+            );
+        } else {
+            println!("0 hits for \"{query}\"");
+        }
         return ExitCode::SUCCESS;
     }
 
+    if opts.ai_out {
+        let total = scored.len();
+        let cap = opts
+            .top_override
+            .or(limit_override)
+            .unwrap_or(ai::DEFAULT_TOP);
+        let shown = ai::effective_limit(cap, total);
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "@dinky cmd=kb sub=search query={} hits={total}",
+            ai::sanitize_ai_scalar(&query, 64)
+        );
+        let _ = writeln!(
+            out,
+            "#hits[{shown}/{total}]\tscore\tid\tfreshness\ttok\tcat\ttags\ttitle\tsummary"
+        );
+        for (score, doc) in scored.iter().take(shown) {
+            let tags_csv = doc.tags.join(",");
+            let _ = writeln!(
+                out,
+                "{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                score,
+                ai::sanitize_ai_cell(&doc.id, 64),
+                freshness_compact(doc, today),
+                doc.est_tokens,
+                ai::sanitize_ai_cell(&doc.category, 32),
+                ai::sanitize_ai_cell(&tags_csv, 48),
+                ai::sanitize_ai_cell(&doc.title, 72),
+                ai::sanitize_ai_cell(&doc.summary, ai::DEFAULT_AI_CELL_CAP),
+            );
+        }
+        ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+
+    let limit = limit_override.unwrap_or(10);
     for (score, doc) in scored.into_iter().take(limit) {
         let sections = load_doc_sections(db, doc.doc_id).unwrap_or_default();
         println!(
@@ -1023,23 +1274,71 @@ fn print_doc_card(doc: &DocRecord, sections: &[SectionRecord], today: i64) {
     }
 }
 
-fn cmd_peek(db: &Database, args: &[String], today: i64) -> ExitCode {
+fn cmd_peek(db: &Database, args: &[String], today: i64, opts: &KbOptions) -> ExitCode {
     let Some(id) = args.first() else {
-        eprintln!("usage: dinky kb peek <id>");
+        if opts.ai_out {
+            ai::print_err("missing <id>", Some("dinky kb peek <id>"));
+        } else {
+            eprintln!("usage: dinky kb peek <id>");
+        }
         return ExitCode::from(2);
     };
     let docs = match load_all_docs(db) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("dinky kb peek: {e}");
+            if opts.ai_out {
+                ai::print_err(&format!("kb peek error: {e}"), None);
+            } else {
+                eprintln!("dinky kb peek: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
     let Some(doc) = find_doc(&docs, id) else {
-        eprintln!("dinky kb: doc '{id}' not found");
+        if opts.ai_out {
+            ai::print_err(&format!("doc '{id}' not found"), None);
+        } else {
+            eprintln!("dinky kb: doc '{id}' not found");
+        }
         return ExitCode::FAILURE;
     };
     let sections = load_doc_sections(db, doc.doc_id).unwrap_or_default();
+    if opts.ai_out {
+        let mut out = String::new();
+        let tags_csv = doc.tags.join(",");
+        let _ = writeln!(
+            out,
+            "@dinky cmd=kb sub=peek id={} freshness={} tok={} cat={} tags={} sections={}",
+            ai::sanitize_ai_scalar(&doc.id, 64),
+            freshness_compact(&doc, today),
+            doc.est_tokens,
+            ai::sanitize_ai_scalar(&doc.category, 32),
+            ai::sanitize_ai_scalar(&tags_csv, 48),
+            sections.len()
+        );
+        if !sections.is_empty() {
+            let total = sections.len();
+            let shown = ai::effective_limit(opts.effective_top(), total);
+            let _ = writeln!(
+                out,
+                "#sections[{shown}/{total}]\tlevel\tlines\ttok\theading"
+            );
+            for sec in sections.iter().take(shown) {
+                let _ = writeln!(
+                    out,
+                    "h{}\tL{}-{}\t{}\t{}",
+                    sec.level,
+                    sec.start_line,
+                    sec.end_line,
+                    sec.est_tokens,
+                    ai::sanitize_ai_cell(&sec.heading, ai::DEFAULT_AI_CELL_CAP)
+                );
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        }
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
     print_doc_card(&doc, &sections, today);
     ExitCode::SUCCESS
 }
@@ -1132,50 +1431,101 @@ fn cmd_get(db: &Database, args: &[String], today: i64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_refs(db: &Database, args: &[String]) -> ExitCode {
+fn cmd_refs(db: &Database, args: &[String], opts: &KbOptions) -> ExitCode {
     let Some(id) = args.first() else {
-        eprintln!("usage: dinky kb refs <id>");
+        if opts.ai_out {
+            ai::print_err("missing <id>", Some("dinky kb refs <id>"));
+        } else {
+            eprintln!("usage: dinky kb refs <id>");
+        }
         return ExitCode::from(2);
     };
     let docs = match load_all_docs(db) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("dinky kb refs: {e}");
+            if opts.ai_out {
+                ai::print_err(&format!("kb refs error: {e}"), None);
+            } else {
+                eprintln!("dinky kb refs: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
     let Some(doc) = find_doc(&docs, id) else {
-        eprintln!("dinky kb: doc '{id}' not found");
+        if opts.ai_out {
+            ai::print_err(&format!("doc '{id}' not found"), None);
+        } else {
+            eprintln!("dinky kb: doc '{id}' not found");
+        }
         return ExitCode::FAILURE;
     };
     if doc.refs.is_empty() {
-        println!("{}: no refs", doc.id);
+        if opts.ai_out {
+            println!(
+                "@dinky cmd=kb sub=refs id={} refs=0 missing=0",
+                ai::sanitize_ai_scalar(&doc.id, 64)
+            );
+        } else {
+            println!("{}: no refs", doc.id);
+        }
         return ExitCode::SUCCESS;
     }
     let parent = Path::new(&doc.path)
         .parent()
         .unwrap_or_else(|| Path::new("."));
+    let checked: Vec<(&str, &str)> = doc
+        .refs
+        .iter()
+        .map(|r| {
+            let p = expand_tilde(r);
+            let exists = if p.is_absolute() {
+                p.exists()
+            } else {
+                parent.join(&p).exists() || Path::new(r).exists()
+            };
+            (if exists { "ok" } else { "missing" }, r.as_str())
+        })
+        .collect();
+    if opts.ai_out {
+        let total = checked.len();
+        let missing = checked.iter().filter(|(s, _)| *s != "ok").count();
+        let shown = ai::effective_limit(opts.effective_top(), total);
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "@dinky cmd=kb sub=refs id={} refs={total} missing={missing}",
+            ai::sanitize_ai_scalar(&doc.id, 64)
+        );
+        let _ = writeln!(out, "#refs[{shown}/{total}]\tstatus\tpath");
+        for (status, path_str) in checked.iter().take(shown) {
+            let _ = writeln!(
+                out,
+                "{status}\t{}",
+                ai::sanitize_ai_path(path_str, ai::DEFAULT_AI_PATH_CAP)
+            );
+        }
+        ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
     println!("refs for {} ({}):", doc.id, doc.refs.len());
-    for r in &doc.refs {
-        let p = expand_tilde(r);
-        let exists = if p.is_absolute() {
-            p.exists()
-        } else {
-            parent.join(&p).exists() || Path::new(r).exists()
-        };
-        let status = if exists { "ok" } else { "missing" };
+    for (status, r) in checked {
         println!("  [{status}] {r}");
     }
     ExitCode::SUCCESS
 }
 
-fn cmd_stale(db: &Database, args: &[String], today: i64) -> ExitCode {
+fn cmd_stale(db: &Database, args: &[String], today: i64, opts: &KbOptions) -> ExitCode {
     let mut override_days: Option<i64> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--days" {
             let Some(n) = args.get(i + 1).and_then(|s| s.parse::<i64>().ok()) else {
-                eprintln!("dinky kb stale: --days requires an integer");
+                if opts.ai_out {
+                    ai::print_err("--days requires an integer", None);
+                } else {
+                    eprintln!("dinky kb stale: --days requires an integer");
+                }
                 return ExitCode::from(2);
             };
             override_days = Some(n.max(0));
@@ -1187,7 +1537,11 @@ fn cmd_stale(db: &Database, args: &[String], today: i64) -> ExitCode {
     let docs = match load_all_docs(db) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("dinky kb stale: {e}");
+            if opts.ai_out {
+                ai::print_err(&format!("kb stale error: {e}"), None);
+            } else {
+                eprintln!("dinky kb stale: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -1195,6 +1549,32 @@ fn cmd_stale(db: &Database, args: &[String], today: i64) -> ExitCode {
         .iter()
         .filter(|d| is_stale(d, today, override_days))
         .collect();
+    if opts.ai_out {
+        let total = stale.len();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "@dinky cmd=kb sub=stale total_docs={} stale={total}",
+            docs.len()
+        );
+        if total > 0 {
+            let shown = ai::effective_limit(opts.effective_top(), total);
+            let _ = writeln!(out, "#stale[{shown}/{total}]\tid\tfreshness\tcat\ttitle");
+            for doc in stale.iter().take(shown) {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}",
+                    ai::sanitize_ai_cell(&doc.id, 64),
+                    freshness_compact(doc, today),
+                    ai::sanitize_ai_cell(&doc.category, 32),
+                    ai::sanitize_ai_cell(&doc.title, ai::DEFAULT_AI_CELL_CAP),
+                );
+            }
+            ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+        }
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
     if stale.is_empty() {
         println!("all {} docs fresh", docs.len());
         return ExitCode::SUCCESS;
@@ -1510,6 +1890,20 @@ fn freshness_badge(doc: &DocRecord, today: i64) -> String {
             }
         }
         None => "[UNVERIFIED]".to_string(),
+    }
+}
+
+fn freshness_compact(doc: &DocRecord, today: i64) -> String {
+    match doc.verified_at.as_deref().and_then(parse_iso_day) {
+        Some(day) => {
+            let age = (today - day).max(0);
+            if age > doc.freshness_days {
+                format!("stale:{age}d/{}d", doc.freshness_days)
+            } else {
+                format!("fresh:{age}d")
+            }
+        }
+        None => "unverified".to_string(),
     }
 }
 
