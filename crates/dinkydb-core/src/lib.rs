@@ -24,7 +24,9 @@ pub use autotune::{
     scan_workload_snapshot, AutoTuneConfig, AutoTuneMode, AutoTuneOverrides, AutoTunePlan,
     HostResources, StorageClass, WorkloadSnapshot,
 };
-pub use btree::{key_head, shortest_separator, BTree, INLINE_VALUE_THRESHOLD};
+pub use btree::{
+    key_head, salvage_leaf_entries, shortest_separator, BTree, INLINE_VALUE_THRESHOLD,
+};
 pub use bulk::{BULK_FILL_PERCENT, CHECKPOINT_BULK_THRESHOLD};
 pub use dinkydb_io::FrameBudget;
 pub use mvcc::{RowLockKind, RowLockWait, StorageEngine, Transaction, TxError};

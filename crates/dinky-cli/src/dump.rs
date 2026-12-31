@@ -1143,14 +1143,11 @@ fn dump_remote_into(
     let all_tables = client
         .list_tables()
         .map_err(|e| format!("list_tables failed: {e}"))?;
-    let catalog_entries = if all_tables.iter().any(|t| t == CATALOG_TABLE) {
-        let hi = vec![0xFFu8; 1024];
-        client
-            .scan_range(CATALOG_TABLE, &[], &hi)
-            .map_err(|e| format!("remote catalog scan failed: {e}"))?
-    } else {
-        Vec::new()
-    };
+    let hi = vec![0xFFu8; 1024];
+    // `list_tables()` hides `_dinky_*` internal tables over DNKY v2, so scan `_dinky_catalog` directly.
+    let catalog_entries = client
+        .scan_range(CATALOG_TABLE, &[], &hi)
+        .unwrap_or_default();
     let catalog = parse_catalog_entries(catalog_entries);
 
     let db_name = conn.database.clone();

@@ -623,6 +623,143 @@ fn top_and_admin_ai_work_against_live_server_without_hanging() {
         );
     }
 
+    // Wave B: Remote admin DB lifecycle (create-db, clone-db, backup-db, queries, drop-db) + remote schema + remote backup!
+    let out = Command::new(dinky_bin())
+        .args([
+            "admin",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "--ai",
+            "create-db",
+            "gamma",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "create-db stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("@dinky cmd=admin sub=create-db ok=true db=gamma "));
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "admin",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "--ai",
+            "clone-db",
+            "alpha",
+            "alpha_copy",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "clone-db stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("@dinky cmd=admin sub=clone-db ok=true src=alpha dst=alpha_copy "));
+
+    let online_bak = dir.join("online_alpha.dinky");
+    let out = Command::new(dinky_bin())
+        .args([
+            "backup",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "-D",
+            "alpha",
+            online_bak.to_str().unwrap(),
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "remote backup stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("@dinky cmd=backup ok=true mode=remote "));
+    assert!(online_bak.is_file());
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "admin",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "--ai",
+            "queries",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let q_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        q_out.starts_with("@dinky cmd=admin sub=queries count="),
+        "q_out={q_out}"
+    );
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "schema",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "-D",
+            "alpha",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "remote schema stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sch_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        sch_out.starts_with("@dinky cmd=schema "),
+        "sch_out={sch_out}"
+    );
+    assert!(sch_out.contains("#tables[1/1]"));
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "admin",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "--ai",
+            "drop-db",
+            "gamma",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "drop-db stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("@dinky cmd=admin sub=drop-db ok=true db=gamma "));
+
     drop(srv);
     let _ = fs::remove_dir_all(&dir);
 }

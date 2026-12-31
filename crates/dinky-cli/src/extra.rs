@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use dinkydb::{
     ChunkStore, Database, DinkyConfig, ExecResult, IsolationMode, NamedProfile, ProllyTree,
 };
-use dinkydb_core::wal::recover_wal_bytes;
+use dinkydb_core::wal::{recover_wal_bytes, WalOp};
 use dinkydb_hw::cpu_caps;
 use dinkydb_math::stats::Log2Histogram;
 use dinkydb_sync::DiffOp;
@@ -28,16 +28,72 @@ use crate::ops::{encode_hex, read_password_file, sibling_wal_path, RemoteConnArg
 // ============================================================================
 
 pub fn run_wal(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky wal <inspect|checkpoint> <path.dinky> [--json | --ai]";
+    let usage = "usage: dinky wal <inspect|checkpoint|dump> <path.dinky|.wal> [--table <T>] [--from-lsn <N>] [--to-lsn <N>] [--json | --ai] [--top <N>]";
     let wants_ai = args.iter().any(|a| a == "--ai");
     let mut sub: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
+    let mut table_filter: Option<String> = None;
+    let mut from_lsn: Option<u64> = None;
+    let mut to_lsn: Option<u64> = None;
     let mut json_out = false;
     let mut ai_out = false;
+    let mut top = ai::DEFAULT_TOP;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--table" | "-t" => {
+                let Some(v) = args.get(i + 1) else {
+                    if wants_ai {
+                        ai::print_err("--table requires a table name", None);
+                    } else {
+                        eprintln!("error: --table requires a table name");
+                    }
+                    return ExitCode::FAILURE;
+                };
+                table_filter = Some(v.clone());
+                i += 2;
+            }
+            "--from-lsn" => {
+                let Some(v) = args.get(i + 1) else {
+                    if wants_ai {
+                        ai::print_err("--from-lsn requires an integer", None);
+                    } else {
+                        eprintln!("error: --from-lsn requires an integer");
+                    }
+                    return ExitCode::FAILURE;
+                };
+                let Ok(n) = v.parse::<u64>() else {
+                    if wants_ai {
+                        ai::print_err(&format!("invalid --from-lsn '{v}'"), None);
+                    } else {
+                        eprintln!("error: invalid --from-lsn '{v}'");
+                    }
+                    return ExitCode::FAILURE;
+                };
+                from_lsn = Some(n);
+                i += 2;
+            }
+            "--to-lsn" => {
+                let Some(v) = args.get(i + 1) else {
+                    if wants_ai {
+                        ai::print_err("--to-lsn requires an integer", None);
+                    } else {
+                        eprintln!("error: --to-lsn requires an integer");
+                    }
+                    return ExitCode::FAILURE;
+                };
+                let Ok(n) = v.parse::<u64>() else {
+                    if wants_ai {
+                        ai::print_err(&format!("invalid --to-lsn '{v}'"), None);
+                    } else {
+                        eprintln!("error: invalid --to-lsn '{v}'");
+                    }
+                    return ExitCode::FAILURE;
+                };
+                to_lsn = Some(n);
+                i += 2;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -47,13 +103,16 @@ pub fn run_wal(args: &[String]) -> ExitCode {
                 i += 1;
             }
             "--top" => {
-                if let Err(msg) = ai::parse_top_arg(args.get(i + 1)) {
-                    if wants_ai {
-                        ai::print_err(&msg, None);
-                    } else {
-                        eprintln!("error: {msg}");
+                match ai::parse_top_arg(args.get(i + 1)) {
+                    Ok(n) => top = n,
+                    Err(msg) => {
+                        if wants_ai {
+                            ai::print_err(&msg, None);
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                        return ExitCode::FAILURE;
                     }
-                    return ExitCode::FAILURE;
                 }
                 i += 2;
             }
@@ -232,6 +291,191 @@ pub fn run_wal(args: &[String]) -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        "dump" => {
+            let wal_path = if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wal"))
+            {
+                path
+            } else {
+                sibling_wal_path(&path)
+            };
+            if !wal_path.is_file() {
+                if ai_out {
+                    println!(
+                        "@dinky cmd=wal sub=dump path={} exists=false batches=0 ops=0 torn_b=0",
+                        ai::sanitize_ai_path_scalar(
+                            &wal_path.display().to_string(),
+                            ai::DEFAULT_AI_PATH_CAP
+                        )
+                    );
+                } else if json_out {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "wal_path": wal_path,
+                            "exists": false,
+                            "batches": 0,
+                            "ops": [],
+                        })
+                    );
+                } else {
+                    println!("wal: {} (not present)", wal_path.display());
+                }
+                return ExitCode::SUCCESS;
+            }
+
+            let raw = match fs::read(&wal_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    if ai_out {
+                        ai::print_err(&format!("wal dump error: {e}"), None);
+                    } else {
+                        eprintln!("wal dump error: {e}");
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rec = recover_wal_bytes(&raw);
+            #[derive(Serialize)]
+            struct WalOpRow {
+                lsn: u64,
+                commit_ts: u64,
+                op: &'static str,
+                table: String,
+                key_hex: String,
+                val_bytes: usize,
+            }
+
+            let mut rows = Vec::new();
+            for batch in &rec.batches {
+                if let Some(lo) = from_lsn {
+                    if batch.lsn < lo {
+                        continue;
+                    }
+                }
+                if let Some(hi) = to_lsn {
+                    if batch.lsn > hi {
+                        continue;
+                    }
+                }
+                for op in &batch.ops {
+                    let (kind, tbl, key_hex, val_bytes) = match op {
+                        WalOp::CreateTable { table } => {
+                            ("create_table", table.as_str(), String::new(), 0usize)
+                        }
+                        WalOp::DropTable { table } => {
+                            ("drop_table", table.as_str(), String::new(), 0usize)
+                        }
+                        WalOp::Put { table, key, value } => (
+                            "put",
+                            table.as_str(),
+                            encode_hex(&key[..key.len().min(32)]),
+                            value.len(),
+                        ),
+                        WalOp::Delete { table, key } => (
+                            "delete",
+                            table.as_str(),
+                            encode_hex(&key[..key.len().min(32)]),
+                            0usize,
+                        ),
+                    };
+                    if let Some(ref want) = table_filter {
+                        if tbl != want {
+                            continue;
+                        }
+                    }
+                    rows.push(WalOpRow {
+                        lsn: batch.lsn,
+                        commit_ts: batch.commit_ts,
+                        op: kind,
+                        table: tbl.to_string(),
+                        key_hex,
+                        val_bytes,
+                    });
+                }
+            }
+
+            if ai_out {
+                let total = rows.len();
+                let mut out = String::new();
+                let _ = writeln!(
+                    out,
+                    "@dinky cmd=wal sub=dump path={} exists=true batches={} ops={} max_lsn={} torn_b={}",
+                    ai::sanitize_ai_path_scalar(
+                        &wal_path.display().to_string(),
+                        ai::DEFAULT_AI_PATH_CAP
+                    ),
+                    rec.batches.len(),
+                    total,
+                    rec.max_lsn,
+                    rec.truncated_tail_bytes,
+                );
+                if total > 0 {
+                    let shown = ai::effective_limit(top, total);
+                    let _ = writeln!(
+                        out,
+                        "#ops[{shown}/{total}]\tlsn\tcommit_ts\top\ttable\tkey_hex\tval_b"
+                    );
+                    for r in rows.iter().take(shown) {
+                        let _ = writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}\t{}\t{}",
+                            r.lsn,
+                            r.commit_ts,
+                            r.op,
+                            ai::sanitize_ai_cell(&r.table, 48),
+                            ai::sanitize_ai_cell(&r.key_hex, 64),
+                            r.val_bytes,
+                        );
+                    }
+                    ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+                }
+                print!("{out}");
+            } else if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "wal_path": wal_path,
+                        "exists": true,
+                        "batches": rec.batches.len(),
+                        "max_lsn": rec.max_lsn,
+                        "truncated_tail_bytes": rec.truncated_tail_bytes,
+                        "ops": rows,
+                    })
+                );
+            } else {
+                println!(
+                    "wal: {} (batches={}, ops={}, max_lsn={}, torn={} B)",
+                    wal_path.display(),
+                    rec.batches.len(),
+                    rows.len(),
+                    rec.max_lsn,
+                    rec.truncated_tail_bytes
+                );
+                println!(
+                    "{:<8} {:<10} {:<13} {:<20} {:<24} {:>8}",
+                    "LSN", "COMMIT_TS", "OP", "TABLE", "KEY_HEX", "VAL_B"
+                );
+                for r in &rows {
+                    println!(
+                        "{:<8} {:<10} {:<13} {:<20} {:<24} {:>8}",
+                        r.lsn,
+                        r.commit_ts,
+                        r.op,
+                        r.table,
+                        if r.key_hex.is_empty() {
+                            "-"
+                        } else {
+                            &r.key_hex
+                        },
+                        r.val_bytes
+                    );
+                }
+            }
+            ExitCode::SUCCESS
         }
         other => {
             if ai_out {

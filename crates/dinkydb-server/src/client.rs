@@ -18,7 +18,7 @@ use dinkydb::{decimal_to_f64, format_decimal, format_unix_utc, parse_timestamp_v
 
 use crate::protocol::{
     read_frame, write_frame, DatabaseInfo, FleetServerStatus, KvPair, Request, Response,
-    ServerStats, SqlResponse, FRAME_FLAGS_NONE,
+    ServerStats, SessionInfo, SqlResponse, FRAME_FLAGS_NONE,
 };
 use crate::ServerError;
 
@@ -713,6 +713,55 @@ impl DinkyClient {
     pub fn server_status(&mut self) -> Result<FleetServerStatus, ServerError> {
         match self.call(&Request::ServerStatus)? {
             Response::ServerStatus(st) => Ok(st),
+            _ => Err(ServerError::UnexpectedResponse),
+        }
+    }
+
+    /// Creates a new `.dinky` database on `DinkySqlServer`.
+    pub fn create_db(&mut self, name: &str, if_not_exists: bool) -> Result<(), ServerError> {
+        match self.call(&Request::CreateDb {
+            name: name.to_string(),
+            if_not_exists,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(ServerError::UnexpectedResponse),
+        }
+    }
+
+    /// Drops an unused `.dinky` database on `DinkySqlServer`.
+    pub fn drop_db(&mut self, name: &str, if_exists: bool) -> Result<(), ServerError> {
+        match self.call(&Request::DropDb {
+            name: name.to_string(),
+            if_exists,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(ServerError::UnexpectedResponse),
+        }
+    }
+
+    /// Clones `src` into a fresh compacted database `dst` inside `DinkySqlServer`'s data directory.
+    pub fn clone_db(&mut self, src: &str, dst: &str) -> Result<(u64, u64), ServerError> {
+        match self.call(&Request::CloneDb {
+            src: src.to_string(),
+            dst: dst.to_string(),
+        })? {
+            Response::Cloned { tables, entries } => Ok((tables, entries)),
+            _ => Err(ServerError::UnexpectedResponse),
+        }
+    }
+
+    /// Lists active client sessions on `DinkySqlServer`.
+    pub fn list_sessions(&mut self) -> Result<Vec<SessionInfo>, ServerError> {
+        match self.call(&Request::ListSessions)? {
+            Response::Sessions(list) => Ok(list),
+            _ => Err(ServerError::UnexpectedResponse),
+        }
+    }
+
+    /// Requests termination of an active client session by `conn_id`.
+    pub fn kill_session(&mut self, conn_id: u32) -> Result<bool, ServerError> {
+        match self.call(&Request::KillSession { conn_id })? {
+            Response::Killed(killed) => Ok(killed),
             _ => Err(ServerError::UnexpectedResponse),
         }
     }

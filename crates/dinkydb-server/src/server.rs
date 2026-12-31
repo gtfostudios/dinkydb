@@ -290,7 +290,12 @@ fn dispatch_request(db: &Database, req: Request) -> Response {
         | Request::ServerStatus
         | Request::QueryScalar { .. }
         | Request::ExecMorsel { .. }
-        | Request::ResetSession => Err(ServerError::Remote(
+        | Request::ResetSession
+        | Request::CreateDb { .. }
+        | Request::DropDb { .. }
+        | Request::CloneDb { .. }
+        | Request::ListSessions
+        | Request::KillSession { .. } => Err(ServerError::Remote(
             "multi-database SQL opcodes require DinkySqlServer RPC listener".into(),
         )),
     };

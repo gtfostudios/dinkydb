@@ -11,6 +11,7 @@ mod maint;
 mod mcp;
 mod ops;
 mod wave_a;
+mod wave_b;
 
 use std::env;
 use std::fs;
@@ -119,6 +120,8 @@ fn main() -> ExitCode {
         Some("config") => wave_a::run_config(&args[1..]),
         Some("explain") => wave_a::run_explain(&args[1..]),
         Some("ready") => wave_a::run_ready(&args[1..]),
+        Some("schema") => wave_b::run_schema(&args[1..]),
+        Some("recover") => wave_b::run_recover(&args[1..]),
         Some("convert") => run_convert(&args[1..]),
         Some("serve") => run_serve(&args[1..]),
         Some("serve-rpc") => run_serve_rpc(&args[1..]),
@@ -136,7 +139,7 @@ fn main() -> ExitCode {
             println!("  dinky vacuum <path.dinky> [--into <dst.dinky>] [--json | --ai]");
             println!("  dinky analyze <path.dinky> [table] [--json | --ai]");
             println!("  dinky kms <tpm-status|status|init|rekey> ... [--json | --ai]");
-            println!("  dinky wal <inspect|checkpoint> <path.dinky> [--json | --ai]");
+            println!("  dinky wal <inspect|checkpoint|dump> <path.dinky|.wal> [--table <T>] [--from-lsn <N>] [--to-lsn <N>] [--json | --ai] [--top <N>]");
             println!(
                 "  dinky diff <left.dinky> <right.dinky> [--table <T>] [--json | --ai] [--top <N>]"
             );
@@ -149,13 +152,15 @@ fn main() -> ExitCode {
             println!(
                 "  dinky explain (<path.dinky> | -h <HOST> -D <DB>) \"<SQL>\" [--analyze] [--json | --ai] [--top <N>]"
             );
-            println!("  dinky backup <src.dinky> <dst.dinky> [--json | --ai]");
+            println!("  dinky backup (<src.dinky> <dst.dinky> | -h <HOST> -D <DB> <dst.dinky>) [--json | --ai]");
+            println!("  dinky schema (<path.dinky> | -h <HOST> -D <DB>) [TABLE] [--ddl] [--json | --ai] [--top <N>]");
+            println!("  dinky recover <damaged.dinky> <rescued.dinky> [--force] [--json | --ai]");
             println!("  dinky dump (<path.dinky> | -h <HOST> (-D <DB> | --all-databases)) [--schema-only|--data-only] [--table <T>] [--exclude-table <T>] [--where <EXPR>] [--drop-table] [--if-not-exists] [--dry-run] [-o <file.sql[.zst|.gz] | dir/>] [--json | --ai]");
             println!("  dinky restore (<path.dinky> | -h <HOST> -D <DB>) [--format sql|csv|tsv|ndjson] [--table <T>] [--json | --ai] <in_file | ->");
             println!("  dinky export (<path.dinky> | -h <HOST> -D <DB>) (<TABLE> | --query \"<SQL>\") [--format csv|tsv|ndjson|sql] [-o <file[.zst|.gz]>] [--json | --ai]");
             println!("  dinky config <validate|autotune|show> ... [--json | --ai]");
             println!("  dinky ready [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [--timeout <SECS>] [--json | --ai]");
-            println!("  dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [--json | --ai] [--top <N>] <ping|status|databases|stats|checkpoint|vacuum|analyze>");
+            println!("  dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [--json | --ai] [--top <N>] <ping|status|databases|stats|checkpoint|vacuum|analyze|create-db|drop-db|clone-db|backup-db|queries|kill>");
             println!(
                 "  dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]"
             );
@@ -444,7 +449,7 @@ fn run_exec(args: &[String]) -> ExitCode {
 }
 
 fn run_backup(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky backup <src.dinky> <dst.dinky> [--json | --ai]";
+    let usage = "usage: dinky backup (<src.dinky> <dst.dinky> | -h <HOST> [-P <PORT>] -D <DB> [-p <PW> | --password-file <PATH>] <dst.dinky> | -S <SOCK> -D <DB> <dst.dinky>) [--json | --ai]";
     let wants_ai = args.iter().any(|a| a == "--ai");
     let fail = |msg: &str, hint: Option<&str>| -> ExitCode {
         if wants_ai {
@@ -458,11 +463,67 @@ fn run_backup(args: &[String]) -> ExitCode {
     };
 
     let mut positionals: Vec<String> = Vec::new();
+    let mut remote = ops::RemoteConnArgs::default();
+    let mut is_remote = false;
     let mut json_out = false;
     let mut ai_out = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--host" => {
+                if let Some(v) = args.get(i + 1) {
+                    remote.host = v.clone();
+                    is_remote = true;
+                    i += 2;
+                } else {
+                    println!("{usage}");
+                    return ExitCode::SUCCESS;
+                }
+            }
+            "-P" | "--port" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("--port requires a value", None);
+                };
+                let Ok(p) = v.parse::<u16>() else {
+                    return fail(&format!("invalid port '{v}'"), None);
+                };
+                remote.port = p;
+                is_remote = true;
+                i += 2;
+            }
+            "-S" | "--socket" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("--socket requires a path", None);
+                };
+                remote.socket = Some(PathBuf::from(v));
+                is_remote = true;
+                i += 2;
+            }
+            "-D" | "--database" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("--database requires a name", None);
+                };
+                remote.database = Some(v.clone());
+                is_remote = true;
+                i += 2;
+            }
+            "-p" | "--password" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("--password requires a value", None);
+                };
+                remote.password = Some(v.clone());
+                i += 2;
+            }
+            "--password-file" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("--password-file requires a path", None);
+                };
+                match ops::read_password_file(Path::new(v)) {
+                    Ok(pw) => remote.password = Some(pw),
+                    Err(e) => return fail(&e, None),
+                }
+                i += 2;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -477,7 +538,7 @@ fn run_backup(args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
-            "-h" | "--help" => {
+            "--help" => {
                 println!("{usage}");
                 return ExitCode::SUCCESS;
             }
@@ -493,10 +554,60 @@ fn run_backup(args: &[String]) -> ExitCode {
         return code;
     }
 
+    let t0 = Instant::now();
+    if is_remote {
+        let Some(dst_arg) = positionals.first() else {
+            return fail("missing <dst.dinky>", Some(usage));
+        };
+        let dst_path = Path::new(dst_arg);
+        match ops::backup_remote_db(&remote, dst_path) {
+            Ok((tables, entries, bytes)) => {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let src_label = format!(
+                    "{}:{}/{}",
+                    remote.host,
+                    remote.port,
+                    remote.database.as_deref().unwrap_or("")
+                );
+                if ai_out {
+                    println!(
+                        "@dinky cmd=backup ok=true mode=remote src={} dst={} tables={} entries={} dst_kib={} ms={}",
+                        ai::sanitize_ai_scalar(&src_label, 96),
+                        ai::sanitize_ai_path_scalar(&dst_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                        tables,
+                        entries,
+                        ai::format_kib_1(bytes),
+                        ai::format_f64_2(ms)
+                    );
+                } else if json_out {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "mode": "remote",
+                            "source": src_label,
+                            "destination": dst_path,
+                            "tables": tables,
+                            "entries": entries,
+                            "backup_bytes": bytes,
+                            "elapsed_ms": ms,
+                        })
+                    );
+                } else {
+                    println!(
+                        "backed up remote {src_label} -> {} (tables={tables}, entries={entries}, bytes={bytes} B, {ms:.2} ms)",
+                        dst_path.display()
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => return fail(&e, None),
+        }
+    }
+
     let (Some(src_arg), Some(dst_arg)) = (positionals.first(), positionals.get(1)) else {
         return fail("missing <src.dinky> or <dst.dinky>", Some(usage));
     };
-    let t0 = Instant::now();
     let src_path = Path::new(src_arg);
     let dst_path = Path::new(dst_arg);
     if !src_path.is_file() {

@@ -24,20 +24,22 @@ The CLI uses zero external argument parser crates (`clap`-free hand-rolled parsi
 | `vacuum` | `dinky vacuum <path.dinky> [--into <dst.dinky>] [--json \| --ai]` | Compact and rewrite DB | in-place | `--into`, `--ai`, `--json` |
 | `analyze` | `dinky analyze <path.dinky> [table] [--json \| --ai]` | Recompute table stats | all tables | `--ai`, `--json` |
 | `kms` | `dinky kms <tpm-status\|status\|init\|rekey> ... [--json \| --ai]` | Envelope KMS and TPM2 | PCRs `0,2,7` | `--key-file`, `--tpm2`, `--pcr`, `--ai` |
-| `wal` | `dinky wal <inspect\|checkpoint> <path.dinky> [--json \| --ai]` | WAL inspection/flush | None | `--ai`, `--json` |
+| `wal` | `dinky wal <inspect\|checkpoint\|dump> <path.dinky\|.wal> [--table <T>] [--from-lsn <N>] [--to-lsn <N>] [--json \| --ai] [--top <N>]` | WAL inspection, flush, decode | None | `--table`, `--from-lsn`, `--ai`, `--json` |
 | `diff` | `dinky diff <left> <right> [--table <T>] [--json \| --ai] [--top <N>]` | Structural/row diff | `--top 25` | `--table`, `--ai`, `--json`, `--top` |
 | `top` | `dinky top [-h] [-P] [-S] [-p \| --password-file] [--interval-ms] [--once] [--json \| --ai] [--top <N>]` | Live server monitor | port `3466` | `--interval-ms`, `--once` |
 | `bench` | `dinky bench [--rows <N>] [--reads <N>] [--path <file>] [--json \| --ai]` | Local read/write benchmark | temp file | `--rows`, `--reads`, `--path` |
 | `completions` | `dinky completions <bash\|zsh\|fish\|powershell>` | Shell completion script | None | None |
 | `exec` | `dinky exec <path.dinky> "<SQL>" [--ai] [--top <N>]` | One-shot local SQL | `--top 25` | `--ai`, `--top` |
 | `explain` | `dinky explain (<file> \| -h -D) "<SQL>" [--analyze] [--json \| --ai] [--top <N>]` | Physical query plan | `--top 25` | `--analyze`, `--ai`, `--json` |
-| `backup` | `dinky backup <src.dinky> <dst.dinky> [--json \| --ai]` | Atomic SI snapshot backup | compacted | `--ai`, `--json` |
+| `schema` | `dinky schema (<file> \| -h -D) [TABLE] [--ddl] [--json \| --ai] [--top <N>]` | Schema AST + BLAKE3 hash | `--top 25` | `--ddl`, `--ai`, `--json` |
+| `recover` | `dinky recover <damaged.dinky> <rescued.dinky> [--force] [--json \| --ai]` | BLAKE3 page salvage + WAL | safe copy | `--force`, `--ai`, `--json` |
+| `backup` | `dinky backup (<src.dinky> <dst.dinky> \| -h -D <dst.dinky>) [--json \| --ai]` | Local/remote SI snapshot | compacted | `--ai`, `--json` |
 | `dump` | `dinky dump (<file> \| -h (-D \| --all-databases)) [--schema-only \| --data-only] [--table <T>] [--exclude-table <T>] [--where <E>] [--drop-table] [--if-not-exists] [--dry-run] [-o <out>] [--json \| --ai]` | Streaming SQL dump (`.zst`/`.gz`) | stdout | `--all-databases`, `--where`, `--dry-run`, `--ai` |
 | `restore` | `dinky restore (<file> \| -h -P -D \| -S -D) [--format sql\|csv\|tsv\|ndjson] [--table <T>] [--no-header] [--batch-size <N>] [--json \| --ai] <in \| ->` | Import SQL/CSV/TSV/NDJSON | alias `load` | `--format`, `--no-header`, `--batch-size`, `--ai` |
 | `export` | `dinky export (<file> \| -h -D) (<T> \| --query "<SQL>") [--format csv\|tsv\|ndjson\|sql] [-o <out>] [--json \| --ai]` | Streaming table/query export | CSV stdout | `--query`, `--format`, `-o`, `--ai` |
 | `config` | `dinky config <validate\|autotune\|show> ... [--json \| --ai]` | TOML validate, autotune, show | mode `server` | `--mode`, `--write`, `--ai`, `--json` |
 | `ready` | `dinky ready [-h] [-P] [-S] [-D] [--timeout <S>] [--interval-ms <MS>] [--quiet] [--json \| --ai]` | Readiness probe/wait loop | single probe | `--timeout`, `--interval-ms`, `--ai` |
-| `admin` | `dinky admin [-h] [-P] [-S] [-D] [-p \| --password-file] [--timeout <S>] [--json \| --ai] [--top <N>] <cmd>` | Remote daemon ops | `ping\|status\|databases\|stats\|checkpoint\|vacuum\|analyze` | `--timeout`, `--ai`, `--json` |
+| `admin` | `dinky admin [-h] [-P] [-S] [-D] [-p \| --password-file] [--timeout <S>] [--json \| --ai] [--top <N>] <cmd>` | Remote daemon ops & DB lifecycle | `ping\|status\|databases\|stats\|checkpoint\|vacuum\|analyze\|create-db\|drop-db\|clone-db\|backup-db\|queries\|kill` | `--timeout`, `--if-not-exists`, `--if-exists`, `--ai` |
 | `serve` | `dinky serve --data-dir <DIR> [OPTIONS]` | Multi-DB daemon | TCP `3465` / RPC `3466` | `--no-legacy-wire`, `--auto-tune` |
 | `serve-rpc` | `dinky serve-rpc <path.dinky> --socket <path.sock>` | Standalone `0o600` KV RPC | Unix only | `--socket` |
 | `kb` | `dinky kb [--source <DIR>]... [--index <kb.dinky>] [--ai] [--top <N>] <cmd>` | Markdown BM25 KB engine | `index\|search\|tags\|peek\|get\|refs\|stale\|status` | `--source`, `--index`, `--ai` |
@@ -121,7 +123,7 @@ dinky mcp
 
 ### `wal`
 
-`dinky wal <inspect | checkpoint> <path.dinky> [--json | --ai]`. Inspects WAL frame counts/bytes or forces a checkpoint flush.
+`dinky wal <inspect | checkpoint | dump> <path.dinky|.wal> [--table <T>] [--from-lsn <N>] [--to-lsn <N>] [--json | --ai] [--top <N>]`. Inspects WAL frame counts/bytes, forces a checkpoint flush, or decodes BLAKE3-verified WAL batches and row operations (`create_table`, `drop_table`, `put`, `delete`).
 
 ### `diff`
 
@@ -143,9 +145,17 @@ dinky mcp
 
 `dinky exec <path.dinky> "<SQL>" [--ai] [--top <N>]`. Opens a local `.dinky` file with `HtapFast` profile and executes one SQL statement. Rejects `--json` (use `--ai` or `dinky-client --format json`).
 
+### `schema`
+
+`dinky schema (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW> | --password-file <PATH>] [TABLE] [--ddl] [--json | --ai] [--top <N>]`. Parses `_dinky_catalog` and DDL ASTs to inspect tables, columns, foreign keys, secondary indexes (`btree`, `vamana`, `bm25`), views, triggers, and a deterministic BLAKE3 schema fingerprint (`--ddl` prints executable SQL DDL).
+
+### `recover`
+
+`dinky recover <damaged.dinky> <rescued.dinky> [--force] [--json | --ai]`. Audits every page frame via BLAKE3, recovers intact tables cleanly or salvages raw `RowBTreeLeaf` pages when page 0 or inner pages are corrupt, replays valid sibling `.wal` batches while skipping torn tails, and atomically writes `<rescued.dinky>`.
+
 ### `backup`
 
-`dinky backup <src.dinky> <dst.dinky> [--json | --ai]`. Streams tables one at a time from a consistent MVCC `Si` read-only snapshot into compacted B+Trees in a temporary file, checkpoints it, removes temporary WAL, and atomically renames to `<dst.dinky>`.
+`dinky backup (<src.dinky> <dst.dinky> | -h <HOST> [-P <PORT>] -D <DB> [-p <PW> | --password-file <PATH>] <dst.dinky> | -S <SOCK> -D <DB> <dst.dinky>) [--json | --ai]` (wrapper: `dinkybackup`). Streams tables from a local MVCC `Si` read-only snapshot or a live remote `DNKY` v2 server into compacted B+Trees, checkpoints, and atomically renames to `<dst.dinky>`.
 
 ### `dump`
 

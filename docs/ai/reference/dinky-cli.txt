@@ -1,5 +1,5 @@
-@topic name=dinky-cli kind=CLI feature=Built-in items=30
-#items[30/30]	item	syntax	scope	default	toml_key	summary
+@topic name=dinky-cli kind=CLI feature=Built-in items=32
+#items[32/32]	item	syntax	scope	default	toml_key	summary
 --version	dinky --version | -V	Print version	None	`-V`, `--version`	`dinky --version` or `dinky -V`.
 about	dinky about | --about	Print version and tagline	None	about	`dinky about` or `dinky --about`.
 init	dinky init <path.dinky> [--config <toml>]	Create empty database	profile `htap-fast`	--config	`dinky init <path.dinky> [--config <dinkydb.toml>]`.
@@ -15,7 +15,9 @@ bench	dinky bench [--rows <N>] [--reads <N>] [--path <file>] [--json | --ai]	Loc
 completions	dinky completions <bash|zsh|fish|powershell>	Shell completion script	None	None	`dinky completions <bash | zsh | fish | powershell>`.
 exec	dinky exec <path.dinky> "<SQL>" [--ai] [--top <N>]	One-shot local SQL	--top 25	`--ai`, `--top`	`dinky exec <path.dinky> "<SQL>" [--ai] [--top <N>]`.
 explain	dinky explain (<file> | -h -D) "<SQL>" [--analyze] [--json | --ai] [--top <N>]	Physical query plan	--top 25	`--analyze`, `--ai`, `--json`	Displays physical query plans and, with `--analyze`, runs the query to report actual rows, timing, and external-spill statistics.
-backup	dinky backup <src.dinky> <dst.dinky> [--json | --ai]	Atomic SI snapshot backup	compacted	`--ai`, `--json`	`dinky backup <src.dinky> <dst.dinky> [--json | --ai]`.
+schema	dinky schema (<file> | -h -D) [TABLE] [--ddl] [--json | --ai] [--top <N>]	Schema AST + BLAKE3 hash	--top 25	`--ddl`, `--ai`, `--json`	Parses `_dinky_catalog` and DDL ASTs to inspect tables, columns, foreign keys, indexes, views, triggers, and a deterministic BLAKE3 schema fingerprint.
+recover	dinky recover <damaged.dinky> <rescued.dinky> [--force] [--json | --ai]	BLAKE3 page salvage + WAL	safe copy	`--force`, `--ai`, `--json`	Audits every page via BLAKE3, recovers intact tables or salvages raw leaf pages, replays valid WAL frames, and atomically writes a rescued `.dinky` file.
+backup	dinky backup (<src.dinky> <dst.dinky> | -h -D <dst.dinky>) [--json | --ai]	Local/remote SI snapshot	compacted	`--ai`, `--json`	Local MVCC snapshot or live remote `DNKY` v2 compacted backup (wrapper: `dinkybackup`).
 dump	dinky dump (<file> | -h (-D | --all-databases)) [--schema-only | --data-only] [--table <T>] [--exclude-table <T>] [--where <E>] [--drop-table] [--if-not-exists] [--dry-run] [-o <out>] [--json | --ai]	Streaming SQL dump (`.zst`/`.gz`)	stdout	`--all-databases`, `--where`, `--dry-run`, `--ai`	Streams DDL and batched INSERT statements (wrapper: `dinkydump`) with optional streaming `.zst`/`.gz` compression, atomic rename, and BLAKE3 receipts.
 restore	dinky restore (<file> | -h -P -D | -S -D) [--format sql|csv|tsv|ndjson] [--table <T>] [--no-header] [--batch-size <N>] [--json | --ai] <in | ->	Import SQL/CSV/TSV/NDJSON	alias `load`	`--format`, `--no-header`, `--batch-size`, `--ai`	`dinky restore` (aliases: `load`, `dinkyrestore`) imports SQL dumps or delimited/NDJSON data with Human, `--json`, and `--ai` output.
 export	dinky export (<file> | -h -D) (<T> | --query "<SQL>") [--format csv|tsv|ndjson|sql] [-o <out>] [--json | --ai]	Streaming table/query export	CSV stdout	`--query`, `--format`, `-o`, `--ai`	Streams table or query results (wrapper: `dinkyexport`) to CSV, TSV, NDJSON, or SQL INSERT batches with optional `.zst`/`.gz` compression.

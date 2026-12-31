@@ -100,13 +100,16 @@ pub fn read_password_file(path: &Path) -> Result<String, String> {
 // ============================================================================
 
 pub fn run_admin(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [-p <PW> | --password-file <PATH>] [--timeout <SECS>] [--json | --ai] [--top <N>] <ping|status|databases|stats|checkpoint|vacuum|analyze>";
+    let usage = "usage: dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [-p <PW> | --password-file <PATH>] [--timeout <SECS>] [--json | --ai] [--top <N>] <ping|status|databases|stats|checkpoint|vacuum|analyze|create-db <DB> [--if-not-exists]|drop-db <DB> [--if-exists]|clone-db <SRC> <DST>|backup-db <DST.dinky>|queries|kill <CONN_ID>>";
     let wants_ai = args.iter().any(|a| a == "--ai");
     let mut conn = RemoteConnArgs::default();
     let mut json_out = false;
     let mut ai_out = false;
     let mut top = ai::DEFAULT_TOP;
     let mut subcmd: Option<String> = None;
+    let mut sub_args: Vec<String> = Vec::new();
+    let mut if_not_exists = false;
+    let mut if_exists = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -243,12 +246,24 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            "--if-not-exists" => {
+                if_not_exists = true;
+                i += 1;
+            }
+            "--if-exists" => {
+                if_exists = true;
+                i += 1;
+            }
             "--help" => {
                 println!("{usage}");
                 return ExitCode::SUCCESS;
             }
             other if !other.starts_with('-') && subcmd.is_none() => {
                 subcmd = Some(other.to_string());
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                sub_args.push(other.to_string());
                 i += 1;
             }
             other => {
@@ -639,6 +654,338 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                 }
             }
         }
+        "create-db" => {
+            let Some(name) = sub_args.first() else {
+                if ai_out {
+                    ai::print_err("'dinky admin create-db' requires <DB>", Some(usage));
+                } else {
+                    eprintln!("error: 'dinky admin create-db' requires <DB>");
+                }
+                return ExitCode::FAILURE;
+            };
+            match client.create_db(name, if_not_exists) {
+                Ok(()) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if ai_out {
+                        println!(
+                            "@dinky cmd=admin sub=create-db ok=true db={} if_not_exists={} ms={}",
+                            ai::sanitize_ai_scalar(name, 64),
+                            if_not_exists,
+                            ai::format_f64_2(ms)
+                        );
+                    } else if json_out {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "database": name,
+                                "if_not_exists": if_not_exists,
+                                "elapsed_ms": ms,
+                            })
+                        );
+                    } else {
+                        println!("created database '{name}' ({ms:.2} ms)");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    if ai_out {
+                        ai::print_err(&format!("create-db error: {e}"), None);
+                    } else {
+                        eprintln!("create-db error: {e}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "drop-db" => {
+            let Some(name) = sub_args.first() else {
+                if ai_out {
+                    ai::print_err("'dinky admin drop-db' requires <DB>", Some(usage));
+                } else {
+                    eprintln!("error: 'dinky admin drop-db' requires <DB>");
+                }
+                return ExitCode::FAILURE;
+            };
+            match client.drop_db(name, if_exists) {
+                Ok(()) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if ai_out {
+                        println!(
+                            "@dinky cmd=admin sub=drop-db ok=true db={} if_exists={} ms={}",
+                            ai::sanitize_ai_scalar(name, 64),
+                            if_exists,
+                            ai::format_f64_2(ms)
+                        );
+                    } else if json_out {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "database": name,
+                                "if_exists": if_exists,
+                                "elapsed_ms": ms,
+                            })
+                        );
+                    } else {
+                        println!("dropped database '{name}' ({ms:.2} ms)");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    if ai_out {
+                        ai::print_err(&format!("drop-db error: {e}"), None);
+                    } else {
+                        eprintln!("drop-db error: {e}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "clone-db" => {
+            let (Some(src), Some(dst)) = (sub_args.first(), sub_args.get(1)) else {
+                if ai_out {
+                    ai::print_err("'dinky admin clone-db' requires <SRC> <DST>", Some(usage));
+                } else {
+                    eprintln!("error: 'dinky admin clone-db' requires <SRC> <DST>");
+                }
+                return ExitCode::FAILURE;
+            };
+            match client.clone_db(src, dst) {
+                Ok((tables, entries)) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if ai_out {
+                        println!(
+                            "@dinky cmd=admin sub=clone-db ok=true src={} dst={} tables={} entries={} ms={}",
+                            ai::sanitize_ai_scalar(src, 64),
+                            ai::sanitize_ai_scalar(dst, 64),
+                            tables,
+                            entries,
+                            ai::format_f64_2(ms)
+                        );
+                    } else if json_out {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "source": src,
+                                "destination": dst,
+                                "tables": tables,
+                                "entries": entries,
+                                "elapsed_ms": ms,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "cloned '{src}' -> '{dst}' (tables={tables}, entries={entries}, {ms:.2} ms)"
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    if ai_out {
+                        ai::print_err(&format!("clone-db error: {e}"), None);
+                    } else {
+                        eprintln!("clone-db error: {e}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "backup-db" => {
+            if conn.database.is_none() {
+                if ai_out {
+                    ai::print_err("'dinky admin backup-db' requires -D <database>", None);
+                } else {
+                    eprintln!("error: 'dinky admin backup-db' requires -D <database>");
+                }
+                return ExitCode::FAILURE;
+            }
+            let Some(dst) = sub_args.first() else {
+                if ai_out {
+                    ai::print_err("'dinky admin backup-db' requires <DST.dinky>", Some(usage));
+                } else {
+                    eprintln!("error: 'dinky admin backup-db' requires <DST.dinky>");
+                }
+                return ExitCode::FAILURE;
+            };
+            drop(client);
+            match backup_remote_db(&conn, Path::new(dst)) {
+                Ok((tables, entries, bytes)) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if ai_out {
+                        println!(
+                            "@dinky cmd=admin sub=backup-db ok=true db={} dst={} tables={} entries={} dst_kib={} ms={}",
+                            ai::sanitize_ai_scalar(conn.database.as_deref().unwrap_or(""), 64),
+                            ai::sanitize_ai_path_scalar(dst, ai::DEFAULT_AI_PATH_CAP),
+                            tables,
+                            entries,
+                            ai::format_kib_1(bytes),
+                            ai::format_f64_2(ms)
+                        );
+                    } else if json_out {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "database": conn.database,
+                                "destination": dst,
+                                "tables": tables,
+                                "entries": entries,
+                                "backup_bytes": bytes,
+                                "elapsed_ms": ms,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "online backup {} -> {} (tables={tables}, entries={entries}, bytes={bytes} B, {ms:.2} ms)",
+                            conn.database.as_deref().unwrap_or(""),
+                            dst
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    if ai_out {
+                        ai::print_err(&format!("backup-db error: {e}"), None);
+                    } else {
+                        eprintln!("backup-db error: {e}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "queries" | "sessions" | "processlist" => match client.list_sessions() {
+            Ok(sessions) => {
+                if ai_out {
+                    let total = sessions.len();
+                    let mut out = String::new();
+                    let _ = writeln!(out, "@dinky cmd=admin sub=queries count={total}");
+                    if total > 0 {
+                        let shown = ai::effective_limit(top, total);
+                        let _ = writeln!(
+                            out,
+                            "#sessions[{shown}/{total}]\tid\tproto\tdb\tstate\telapsed_ms\tquery"
+                        );
+                        for s in sessions.iter().take(shown) {
+                            let _ = writeln!(
+                                out,
+                                "{}\t{}\t{}\t{}\t{}\t{}",
+                                s.conn_id,
+                                ai::sanitize_ai_cell(&s.protocol, 16),
+                                ai::sanitize_ai_cell(&s.database, 48),
+                                ai::sanitize_ai_cell(&s.state, 16),
+                                s.elapsed_ms,
+                                ai::sanitize_ai_cell(&s.current_query, ai::DEFAULT_AI_CELL_CAP),
+                            );
+                        }
+                        ai::emit_omitted(&mut out, shown, total, &format!("--top {total}"));
+                    }
+                    print!("{out}");
+                } else if json_out {
+                    let items: Vec<_> = sessions
+                        .iter()
+                        .map(|s| {
+                            serde_json::json!({
+                                "conn_id": s.conn_id,
+                                "protocol": s.protocol,
+                                "database": s.database,
+                                "state": s.state,
+                                "elapsed_ms": s.elapsed_ms,
+                                "current_query": s.current_query,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::json!({ "sessions": items }));
+                } else {
+                    println!(
+                        "{:<6} {:<8} {:<16} {:<8} {:>10}  QUERY",
+                        "ID", "PROTO", "DB", "STATE", "ELAPSED_MS"
+                    );
+                    for s in &sessions {
+                        println!(
+                            "{:<6} {:<8} {:<16} {:<8} {:>10}  {}",
+                            s.conn_id,
+                            s.protocol,
+                            if s.database.is_empty() {
+                                "-"
+                            } else {
+                                &s.database
+                            },
+                            s.state,
+                            s.elapsed_ms,
+                            if s.current_query.is_empty() {
+                                "-"
+                            } else {
+                                &s.current_query
+                            }
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                if ai_out {
+                    ai::print_err(&format!("queries error: {e}"), None);
+                } else {
+                    eprintln!("queries error: {e}");
+                }
+                ExitCode::FAILURE
+            }
+        },
+        "kill" => {
+            let Some(raw_id) = sub_args.first() else {
+                if ai_out {
+                    ai::print_err("'dinky admin kill' requires <CONN_ID>", Some(usage));
+                } else {
+                    eprintln!("error: 'dinky admin kill' requires <CONN_ID>");
+                }
+                return ExitCode::FAILURE;
+            };
+            let Ok(conn_id) = raw_id.parse::<u32>() else {
+                if ai_out {
+                    ai::print_err(&format!("invalid connection id '{raw_id}'"), None);
+                } else {
+                    eprintln!("error: invalid connection id '{raw_id}'");
+                }
+                return ExitCode::FAILURE;
+            };
+            match client.kill_session(conn_id) {
+                Ok(killed) => {
+                    if ai_out {
+                        println!(
+                            "@dinky cmd=admin sub=kill ok=true conn_id={conn_id} killed={killed}"
+                        );
+                    } else if json_out {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "conn_id": conn_id,
+                                "killed": killed,
+                            })
+                        );
+                    } else if killed {
+                        println!("marked session {conn_id} for termination");
+                    } else {
+                        println!("session {conn_id} not found");
+                    }
+                    if killed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    if ai_out {
+                        ai::print_err(&format!("kill error: {e}"), None);
+                    } else {
+                        eprintln!("kill error: {e}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         other => {
             if ai_out {
                 ai::print_err(&format!("unknown admin subcommand '{other}'"), Some(usage));
@@ -648,6 +995,101 @@ pub fn run_admin(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Pulls an online compacted `.dinky` backup from a running `DinkySqlServer` over `DNKY` v2
+/// and atomically renames it into `dst_path`. Returns `(tables, entries, backup_bytes)`.
+pub(crate) fn backup_remote_db(
+    conn: &RemoteConnArgs,
+    dst_path: &Path,
+) -> Result<(usize, u64, u64), String> {
+    if conn.database.is_none() {
+        return Err("remote backup requires -D <database>".to_string());
+    }
+    if let Some(parent) = dst_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create destination directory: {e}"))?;
+        }
+    }
+
+    let mut client = conn.connect()?;
+    let mut tables = client
+        .list_tables()
+        .map_err(|e| format!("list_tables failed: {e}"))?;
+    // `list_tables()` hides internal `_dinky_*` tables; include catalog & stats so SQL schema survives online backup.
+    for internal in ["_dinky_catalog", "_dinky_stats"] {
+        if !tables.iter().any(|t| t == internal) {
+            if let Ok(rows) = client.scan_range(internal, &[], &[0xFFu8; 64]) {
+                if !rows.is_empty() {
+                    tables.push(internal.to_string());
+                }
+            }
+        }
+    }
+
+    let mut tmp_os = dst_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    let mut tmp_wal_os = tmp_path.as_os_str().to_os_string();
+    tmp_wal_os.push(".wal");
+    let tmp_wal_path = PathBuf::from(tmp_wal_os);
+    let _ = fs::remove_file(&tmp_path);
+    let _ = fs::remove_file(&tmp_wal_path);
+
+    let mut dst_cfg = DinkyConfig::for_profile(NamedProfile::HtapFast);
+    dst_cfg.buffer_pool_mib = 16;
+    let dst_db = Database::open(&tmp_path, dst_cfg)
+        .map_err(|e| format!("failed to initialize temporary destination: {e}"))?;
+
+    let hi = vec![0xFFu8; 16_384];
+    let mut total_rows = 0u64;
+    for tbl in &tables {
+        if let Err(e) = dst_db.create_table(tbl) {
+            drop(dst_db);
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(&tmp_wal_path);
+            return Err(format!("failed creating table '{tbl}': {e}"));
+        }
+        let kvs = match client.scan_range(tbl, &[], &hi) {
+            Ok(r) => r,
+            Err(e) => {
+                drop(dst_db);
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(&tmp_wal_path);
+                return Err(format!("remote scan_range on '{tbl}' failed: {e}"));
+            }
+        };
+        total_rows = total_rows.saturating_add(kvs.len() as u64);
+        if !kvs.is_empty() {
+            if let Err(e) = dst_db.bulk_insert_table(tbl, kvs) {
+                drop(dst_db);
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(&tmp_wal_path);
+                return Err(format!("failed bulk-writing table '{tbl}': {e}"));
+            }
+        }
+    }
+
+    if let Err(e) = dst_db.checkpoint() {
+        drop(dst_db);
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(&tmp_wal_path);
+        return Err(format!("failed checkpointing destination: {e}"));
+    }
+    drop(dst_db);
+    let _ = fs::remove_file(&tmp_wal_path);
+
+    let mut dst_wal_os = dst_path.as_os_str().to_os_string();
+    dst_wal_os.push(".wal");
+    let _ = fs::remove_file(PathBuf::from(dst_wal_os));
+
+    fs::rename(&tmp_path, dst_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("atomic rename failed: {e}")
+    })?;
+    let bytes = fs::metadata(dst_path).map(|m| m.len()).unwrap_or(0);
+    Ok((tables.len(), total_rows, bytes))
 }
 
 // ============================================================================

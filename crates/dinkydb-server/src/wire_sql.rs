@@ -33,8 +33,8 @@ use dinkydb::{
     compute_autotune_plan, decode_u64_key, format_decimal, format_unix_utc, parse_decimal_str,
     parse_timestamp_value_secs, probe_current_rss_bytes, rescale_decimal, scan_workload_snapshot,
     AutoTuneConfig, AutoTuneMode, AutoTuneOverrides, AutoTunePlan, Database, DinkyConfig,
-    ExecError, ExecResult, FrameBudget, HostResources, IoEngineMode, NamedProfile, QueryEngine,
-    Value,
+    ExecError, ExecResult, FrameBudget, HostResources, IoEngineMode, IsolationMode, NamedProfile,
+    QueryEngine, Value,
 };
 use dinkydb_sec::{
     ct_eq, ct_eq_str, ensure_confined_path, fill_entropy_bytes, validate_relative_path,
@@ -48,7 +48,7 @@ use dinkydb_sql::{
 use crate::client::DEFAULT_DINKY_RPC_PORT;
 use crate::protocol::{
     write_frame_adaptive, ColumnarMorsel, DatabaseInfo, FleetServerStatus, Request, Response,
-    ServerStats, SqlResponse, FRAME_FLAG_LZ4,
+    ServerStats, SessionInfo, SqlResponse, FRAME_FLAG_LZ4,
 };
 use crate::ServerError;
 
@@ -350,6 +350,87 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
+struct ActiveSessionEntry {
+    conn_id: u32,
+    protocol: &'static str,
+    started_at: Instant,
+    killed: AtomicBool,
+    meta: Mutex<(String, &'static str, String)>, // (database, state, current_query)
+}
+
+impl ActiveSessionEntry {
+    fn new(conn_id: u32, protocol: &'static str) -> Self {
+        Self {
+            conn_id,
+            protocol,
+            started_at: Instant::now(),
+            killed: AtomicBool::new(false),
+            meta: Mutex::new((String::new(), "idle", String::new())),
+        }
+    }
+
+    fn set_status(&self, db: &str, state: &'static str, query: &str) {
+        if let Ok(mut g) = self.meta.lock() {
+            g.0.clear();
+            g.0.push_str(db);
+            g.1 = state;
+            g.2.clear();
+            let trimmed = query.trim();
+            if trimmed.len() <= 200 {
+                g.2.push_str(trimmed);
+            } else {
+                let mut end = 200;
+                while !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                g.2.push_str(&trimmed[..end]);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> SessionInfo {
+        let (database, state, current_query) = self
+            .meta
+            .lock()
+            .map(|g| (g.0.clone(), g.1.to_string(), g.2.clone()))
+            .unwrap_or_else(|_| (String::new(), "unknown".to_string(), String::new()));
+        SessionInfo {
+            conn_id: self.conn_id,
+            protocol: self.protocol.to_string(),
+            database,
+            state,
+            elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+            current_query,
+        }
+    }
+}
+
+struct SessionTrackGuard {
+    shared: Arc<ServerShared>,
+    entry: Arc<ActiveSessionEntry>,
+}
+
+impl SessionTrackGuard {
+    fn register(shared: &Arc<ServerShared>, conn_id: u32, protocol: &'static str) -> Self {
+        let entry = Arc::new(ActiveSessionEntry::new(conn_id, protocol));
+        if let Ok(mut map) = shared.active_sessions.write() {
+            map.insert(conn_id, Arc::clone(&entry));
+        }
+        Self {
+            shared: Arc::clone(shared),
+            entry,
+        }
+    }
+}
+
+impl Drop for SessionTrackGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.shared.active_sessions.write() {
+            map.remove(&self.entry.conn_id);
+        }
+    }
+}
+
 struct ServerShared {
     data_dir: PathBuf,
     db_config: DinkyConfig,
@@ -357,6 +438,7 @@ struct ServerShared {
     frame_budget: Arc<FrameBudget>,
     password: Option<String>,
     databases: RwLock<HashMap<String, Arc<SharedDbEntry>>>,
+    active_sessions: RwLock<HashMap<u32, Arc<ActiveSessionEntry>>>,
     next_conn_id: CachePadded<AtomicU32>,
     active_connections: CachePadded<AtomicUsize>,
     max_connections: usize,
@@ -567,6 +649,112 @@ impl ServerShared {
         Ok(())
     }
 
+    fn clone_db(&self, src_lower: &str, dst_lower: &str) -> Result<(u64, u64), WireError> {
+        if src_lower == dst_lower {
+            return Err(WireError::new(
+                1007,
+                "HY000",
+                "Source and destination database names must be distinct".to_string(),
+            ));
+        }
+        if self.db_exists(dst_lower)? {
+            return Err(WireError::new(
+                1007,
+                "HY000",
+                format!("Can't clone database '{dst_lower}'; database already exists"),
+            ));
+        }
+        let src_entry = self.open_existing_db(src_lower)?;
+        let dst_path = self.db_path_for(dst_lower)?;
+
+        let mut tmp_os = dst_path.as_os_str().to_os_string();
+        tmp_os.push(format!(".clone.{}.tmp", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
+        let mut tmp_wal_os = tmp_path.as_os_str().to_os_string();
+        tmp_wal_os.push(".wal");
+        let tmp_wal_path = PathBuf::from(tmp_wal_os);
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(&tmp_wal_path);
+
+        let mut dst_cfg = DinkyConfig::for_profile(NamedProfile::HtapFast);
+        dst_cfg.page_size_bytes = src_entry.db.superblock().page_size as usize;
+        dst_cfg.isolation = src_entry.db.superblock().isolation;
+        dst_cfg.buffer_pool_mib = 16;
+
+        let dst_db = Database::open(&tmp_path, dst_cfg).map_err(|e| {
+            WireError::new(
+                1105,
+                "HY000",
+                format!("failed initializing clone target: {e}"),
+            )
+        })?;
+
+        let tables = src_entry.db.table_names();
+        let hi = vec![0xFFu8; 16_384];
+        let mut total_entries = 0u64;
+        let mut tx = src_entry.db.begin_with(IsolationMode::Si);
+        for tbl in &tables {
+            if let Err(e) = dst_db.create_table(tbl) {
+                tx.rollback();
+                drop(dst_db);
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(&tmp_wal_path);
+                return Err(WireError::new(
+                    1105,
+                    "HY000",
+                    format!("clone create_table '{tbl}' failed: {e}"),
+                ));
+            }
+            let kvs = match tx.scan_range(tbl, &[], &hi) {
+                Ok(r) => r,
+                Err(e) => {
+                    tx.rollback();
+                    drop(dst_db);
+                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fs::remove_file(&tmp_wal_path);
+                    return Err(WireError::new(
+                        1105,
+                        "HY000",
+                        format!("clone scan '{tbl}' failed: {e}"),
+                    ));
+                }
+            };
+            total_entries = total_entries.saturating_add(kvs.len() as u64);
+            if !kvs.is_empty() {
+                if let Err(e) = dst_db.bulk_insert_table(tbl, kvs) {
+                    tx.rollback();
+                    drop(dst_db);
+                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fs::remove_file(&tmp_wal_path);
+                    return Err(WireError::new(
+                        1105,
+                        "HY000",
+                        format!("clone bulk_insert '{tbl}' failed: {e}"),
+                    ));
+                }
+            }
+        }
+        tx.rollback();
+
+        if let Err(e) = dst_db.checkpoint() {
+            drop(dst_db);
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(&tmp_wal_path);
+            return Err(WireError::new(
+                1105,
+                "HY000",
+                format!("clone checkpoint failed: {e}"),
+            ));
+        }
+        drop(dst_db);
+        let _ = fs::remove_file(&tmp_wal_path);
+        fs::rename(&tmp_path, &dst_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            WireError::new(1105, "HY000", format!("clone rename failed: {e}"))
+        })?;
+        Ok((tables.len() as u64, total_entries))
+    }
+
     fn list_databases(&self) -> Vec<String> {
         let mut names: BTreeSet<String> = self.databases.read().unwrap().keys().cloned().collect();
         if let Ok(entries) = fs::read_dir(&self.data_dir) {
@@ -722,6 +910,7 @@ impl DinkySqlServer {
             frame_budget,
             password: config.password,
             databases: RwLock::new(HashMap::new()),
+            active_sessions: RwLock::new(HashMap::new()),
             next_conn_id: CachePadded(AtomicU32::new(1)),
             active_connections: CachePadded(AtomicUsize::new(0)),
             max_connections,
@@ -1355,6 +1544,7 @@ fn serve_connection<R: Read, W: Write>(
     let mut writer = BufWriter::new(write_half);
 
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let _track = SessionTrackGuard::register(&shared, conn_id, "sql-v10");
     let mut session = Session::new(conn_id);
 
     // 1. Generate 20-byte non-zero random scramble and send `HandshakeV10` (seq = 0).
@@ -1675,13 +1865,14 @@ fn serve_rpc_connection<R: Read, W: Write>(
     let mut rx_buf = Vec::with_capacity(4096);
 
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let track = SessionTrackGuard::register(&shared, conn_id, "dnky-v2");
     let mut session = Session::new(conn_id);
     session.client_caps = SERVER_CAPABILITIES;
     let mut authenticated = shared.password.is_none();
     let mut last_activity = Instant::now();
     let mut tx_last_activity: Option<Instant> = None;
 
-    while !shutdown.load(Ordering::Acquire) {
+    while !shutdown.load(Ordering::Acquire) && !track.entry.killed.load(Ordering::Acquire) {
         let (op, flags) = match crate::protocol::read_frame_into(&mut reader, &mut rx_buf) {
             Ok(frame) => {
                 last_activity = Instant::now();
@@ -1728,7 +1919,23 @@ fn serve_rpc_connection<R: Read, W: Write>(
         let payload = rx_buf.as_slice();
 
         let resp = match Request::decode(op, payload) {
-            Ok(req) => dispatch_rpc_request(&mut session, &shared, &mut authenticated, req),
+            Ok(req) => {
+                let db_label = session.active_db.as_deref().unwrap_or("");
+                let query_hint = match &req {
+                    Request::QuerySql { sql, .. } => sql.as_str(),
+                    Request::PrepareSql { sql } => sql.as_str(),
+                    Request::ExecPrepared { .. } => "<prepared>",
+                    Request::QueryScalar { .. } => "<scalar>",
+                    Request::ExecMorsel { .. } => "<morsel>",
+                    _ => "",
+                };
+                track.entry.set_status(db_label, "active", query_hint);
+                let out = dispatch_rpc_request(&mut session, &shared, &mut authenticated, req);
+                let next_db = session.active_db.as_deref().unwrap_or("");
+                let next_state = if session.in_tx { "in_tx" } else { "idle" };
+                track.entry.set_status(next_db, next_state, "");
+                out
+            }
             Err(err) => Response::Err(err.to_string()),
         };
         if session.in_tx {
@@ -2072,6 +2279,80 @@ fn dispatch_authenticated_rpc(
                 checkpoints_run: shared.checkpoints_run.load(Ordering::Relaxed),
                 open_databases,
             }))
+        }
+        Request::CreateDb {
+            name,
+            if_not_exists,
+        } => {
+            let lower = shared
+                .validate_db_name(&name)
+                .map_err(format_rpc_wire_error)?;
+            let existed = shared.db_exists(&lower).map_err(format_rpc_wire_error)?;
+            if existed {
+                if if_not_exists {
+                    return Ok(Response::Ok);
+                }
+                return Err(format!(
+                    "[SQLSTATE:HY000] Can't create database '{lower}'; database exists"
+                ));
+            }
+            shared
+                .open_or_create_db(&lower)
+                .map_err(format_rpc_wire_error)?;
+            Ok(Response::Ok)
+        }
+        Request::DropDb { name, if_exists } => {
+            let lower = shared
+                .validate_db_name(&name)
+                .map_err(format_rpc_wire_error)?;
+            if session.active_db.as_deref() == Some(lower.as_str()) {
+                session.active_db = None;
+                session.db_entry = None;
+                session.engine = None;
+                session.prepared_stmts.clear();
+                session.in_tx = false;
+            }
+            shared
+                .drop_db(&lower, if_exists)
+                .map_err(format_rpc_wire_error)?;
+            Ok(Response::Ok)
+        }
+        Request::CloneDb { src, dst } => {
+            let src_lower = shared
+                .validate_db_name(&src)
+                .map_err(format_rpc_wire_error)?;
+            let dst_lower = shared
+                .validate_db_name(&dst)
+                .map_err(format_rpc_wire_error)?;
+            let (tables, entries) = shared
+                .clone_db(&src_lower, &dst_lower)
+                .map_err(format_rpc_wire_error)?;
+            Ok(Response::Cloned { tables, entries })
+        }
+        Request::ListSessions => {
+            let mut list: Vec<SessionInfo> = shared
+                .active_sessions
+                .read()
+                .map(|m| m.values().map(|e| e.snapshot()).collect())
+                .unwrap_or_default();
+            list.sort_by_key(|s| s.conn_id);
+            Ok(Response::Sessions(list))
+        }
+        Request::KillSession { conn_id } => {
+            if conn_id == session.conn_id {
+                return Err("cannot kill own admin session".to_string());
+            }
+            let killed = shared
+                .active_sessions
+                .read()
+                .ok()
+                .and_then(|m| m.get(&conn_id).cloned())
+                .map(|e| {
+                    e.killed.store(true, Ordering::Release);
+                    true
+                })
+                .unwrap_or(false);
+            Ok(Response::Killed(killed))
         }
         Request::Ping | Request::SelectDb { .. } => unreachable!("handled in outer match"),
     }

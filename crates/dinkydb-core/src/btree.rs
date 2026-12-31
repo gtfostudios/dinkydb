@@ -47,6 +47,23 @@ fn derive_max_cached_nodes(pool: &BufferPool) -> usize {
         .min(pool.max_swizzled_nodes())
 }
 
+/// Key-value pair recovered directly from an intact `RowBTreeLeaf` page.
+pub type SalvagedKv = (Vec<u8>, Vec<u8>);
+
+/// Salvages all inline `(key, value)` pairs directly from a verified `RowBTreeLeaf` page payload.
+///
+/// Used by offline recovery (`dinky recover`) when the superblock or inner B+Tree pages are damaged.
+pub fn salvage_leaf_entries(raw: &[u8]) -> Result<Vec<SalvagedKv>, CoreError> {
+    let leaf = LeafNode::decode(0, raw, 0)?;
+    let mut out = Vec::with_capacity(leaf.entries.len());
+    for entry in leaf.entries {
+        if let LeafValue::Inline(val) = entry.val {
+            out.push((entry.key, val));
+        }
+    }
+    Ok(out)
+}
+
 /// Computes the 4-byte big-endian key head for fast integer-order prefix comparisons.
 #[inline]
 pub fn key_head(key: &[u8]) -> u32 {

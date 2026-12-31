@@ -36,8 +36,8 @@ pub use legacy_wire_import::{
 };
 pub use protocol::{
     read_frame, write_frame, write_frame_adaptive, ColumnarMorsel, DatabaseInfo, FleetServerStatus,
-    KvPair, MorselColumn, Opcode, Request, Response, ServerStats, SqlResponse, FRAME_FLAGS_NONE,
-    FRAME_FLAG_LZ4, FRAME_HEADER_LEN, FRAME_MAGIC, MAX_FRAME_BYTES,
+    KvPair, MorselColumn, Opcode, Request, Response, ServerStats, SessionInfo, SqlResponse,
+    FRAME_FLAGS_NONE, FRAME_FLAG_LZ4, FRAME_HEADER_LEN, FRAME_MAGIC, MAX_FRAME_BYTES,
 };
 #[cfg(unix)]
 pub use server::DinkyServer;

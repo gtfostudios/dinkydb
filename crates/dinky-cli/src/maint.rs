@@ -1077,7 +1077,7 @@ pub fn run_completions(args: &[String]) -> ExitCode {
         eprintln!("{usage}");
         return ExitCode::FAILURE;
     };
-    let dinky_cmds = "about init inspect check verify exec explain backup dump restore load export config ready admin vacuum analyze kms wal diff top bench completions convert serve serve-rpc kb docs mcp";
+    let dinky_cmds = "about init inspect check verify exec explain schema recover backup dump restore load export config ready admin vacuum analyze kms wal diff top bench completions convert serve serve-rpc kb docs mcp";
     let wrapper_cmds = "dinkydump dinkyrestore dinkybackup dinkyexport dinkyadmin dinkycheck dinkytop dinkybench dinkydiff dinkykb dinkyd";
     let client_opts = "-h --host -P --port -S --socket -D --database -p --password --password-file --file -e --execute -f --script --format --ai --top --no-color --no-timing --config -V --version --help";
 

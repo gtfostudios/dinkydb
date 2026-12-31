@@ -55,6 +55,12 @@ pub enum Opcode {
     QueryScalar = 17,
     ExecMorsel = 18,
     ResetSession = 19,
+    // DNKY v2 Wave B database lifecycle & live session administration opcodes
+    CreateDb = 20,
+    DropDb = 21,
+    CloneDb = 22,
+    ListSessions = 23,
+    KillSession = 24,
     Ok = 128,
     Err = 129,
 }
@@ -82,11 +88,27 @@ impl Opcode {
             17 => Some(Self::QueryScalar),
             18 => Some(Self::ExecMorsel),
             19 => Some(Self::ResetSession),
+            20 => Some(Self::CreateDb),
+            21 => Some(Self::DropDb),
+            22 => Some(Self::CloneDb),
+            23 => Some(Self::ListSessions),
+            24 => Some(Self::KillSession),
             128 => Some(Self::Ok),
             129 => Some(Self::Err),
             _ => None,
         }
     }
+}
+
+/// Live client session summary returned by [`Request::ListSessions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub conn_id: u32,
+    pub protocol: String,
+    pub database: String,
+    pub state: String,
+    pub elapsed_ms: u64,
+    pub current_query: String,
 }
 
 /// Snapshot of single-database storage and WAL counters returned by [`Request::Stats`].
@@ -589,6 +611,22 @@ pub enum Request {
         params: Vec<Value>,
     },
     ResetSession,
+    CreateDb {
+        name: String,
+        if_not_exists: bool,
+    },
+    DropDb {
+        name: String,
+        if_exists: bool,
+    },
+    CloneDb {
+        src: String,
+        dst: String,
+    },
+    ListSessions,
+    KillSession {
+        conn_id: u32,
+    },
 }
 
 /// Owned key-value row returned from range scans.
@@ -610,6 +648,9 @@ pub enum Response {
     ServerStatus(FleetServerStatus),
     SqlScalar(Option<Value>),
     SqlMorsel(ColumnarMorsel),
+    Cloned { tables: u64, entries: u64 },
+    Sessions(Vec<SessionInfo>),
+    Killed(bool),
     Err(String),
 }
 
@@ -628,6 +669,9 @@ const RESP_DATABASES: u8 = 10;
 const RESP_SERVER_STATUS: u8 = 11;
 const RESP_SQL_SCALAR: u8 = 12;
 const RESP_SQL_MORSEL: u8 = 13;
+const RESP_CLONED: u8 = 14;
+const RESP_SESSIONS: u8 = 15;
+const RESP_KILLED: u8 = 16;
 
 /// Computes the truncated 16-byte BLAKE3 integrity tag for a frame payload.
 #[inline]
@@ -837,6 +881,29 @@ impl Request {
                 Opcode::ExecMorsel
             }
             Self::ResetSession => Opcode::ResetSession,
+            Self::CreateDb {
+                name,
+                if_not_exists,
+            } => {
+                put_str(&mut buf, name)?;
+                buf.push(u8::from(*if_not_exists));
+                Opcode::CreateDb
+            }
+            Self::DropDb { name, if_exists } => {
+                put_str(&mut buf, name)?;
+                buf.push(u8::from(*if_exists));
+                Opcode::DropDb
+            }
+            Self::CloneDb { src, dst } => {
+                put_str(&mut buf, src)?;
+                put_str(&mut buf, dst)?;
+                Opcode::CloneDb
+            }
+            Self::ListSessions => Opcode::ListSessions,
+            Self::KillSession { conn_id } => {
+                buf.extend_from_slice(&conn_id.to_le_bytes());
+                Opcode::KillSession
+            }
         };
         if buf.len() > MAX_FRAME_BYTES {
             return Err(ServerError::FrameTooLarge {
@@ -921,6 +988,22 @@ impl Request {
                 Self::ExecMorsel { stmt_id, params }
             }
             Opcode::ResetSession => Self::ResetSession,
+            Opcode::CreateDb => Self::CreateDb {
+                name: cursor.take_str()?,
+                if_not_exists: cursor.take_u8()? != 0,
+            },
+            Opcode::DropDb => Self::DropDb {
+                name: cursor.take_str()?,
+                if_exists: cursor.take_u8()? != 0,
+            },
+            Opcode::CloneDb => Self::CloneDb {
+                src: cursor.take_str()?,
+                dst: cursor.take_str()?,
+            },
+            Opcode::ListSessions => Self::ListSessions,
+            Opcode::KillSession => Self::KillSession {
+                conn_id: cursor.take_u32()?,
+            },
             Opcode::Ok | Opcode::Err => {
                 return Err(ServerError::InvalidOpcode(op as u8));
             }
@@ -1067,6 +1150,30 @@ impl Response {
                 for lane in &morsel.lanes {
                     encode_morsel_lane(&mut buf, lane)?;
                 }
+                Opcode::Ok
+            }
+            Self::Cloned { tables, entries } => {
+                buf.push(RESP_CLONED);
+                buf.extend_from_slice(&tables.to_le_bytes());
+                buf.extend_from_slice(&entries.to_le_bytes());
+                Opcode::Ok
+            }
+            Self::Sessions(sessions) => {
+                buf.push(RESP_SESSIONS);
+                put_len(&mut buf, sessions.len())?;
+                for s in sessions {
+                    buf.extend_from_slice(&s.conn_id.to_le_bytes());
+                    put_str(&mut buf, &s.protocol)?;
+                    put_str(&mut buf, &s.database)?;
+                    put_str(&mut buf, &s.state)?;
+                    buf.extend_from_slice(&s.elapsed_ms.to_le_bytes());
+                    put_str(&mut buf, &s.current_query)?;
+                }
+                Opcode::Ok
+            }
+            Self::Killed(killed) => {
+                buf.push(RESP_KILLED);
+                buf.push(u8::from(*killed));
                 Opcode::Ok
             }
             Self::Err(msg) => {
@@ -1236,6 +1343,32 @@ impl Response {
                             lanes,
                         })
                     }
+                    RESP_CLONED => Self::Cloned {
+                        tables: cursor.take_u64()?,
+                        entries: cursor.take_u64()?,
+                    },
+                    RESP_SESSIONS => {
+                        let count = cursor.take_len()?;
+                        let mut sessions = Vec::with_capacity(count.min(cursor.remaining() / 24));
+                        for _ in 0..count {
+                            let conn_id = cursor.take_u32()?;
+                            let protocol = cursor.take_str()?;
+                            let database = cursor.take_str()?;
+                            let state = cursor.take_str()?;
+                            let elapsed_ms = cursor.take_u64()?;
+                            let current_query = cursor.take_str()?;
+                            sessions.push(SessionInfo {
+                                conn_id,
+                                protocol,
+                                database,
+                                state,
+                                elapsed_ms,
+                                current_query,
+                            });
+                        }
+                        Self::Sessions(sessions)
+                    }
+                    RESP_KILLED => Self::Killed(cursor.take_u8()? != 0),
                     _ => return Err(ServerError::MalformedPayload("unknown response tag")),
                 }
             }
