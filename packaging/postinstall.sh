@@ -27,6 +27,16 @@ if [ -x /usr/bin/dinky ]; then
   if [ -f /usr/local/bin/dinky ] || [ -L /usr/local/bin/dinky ]; then
     rm -f /usr/local/bin/dinky
   fi
+  # Remove shadowed legacy /etc/systemd/system/dinkydb.service referencing /usr/local/bin/dinky
+  # so systemd loads the packaged /lib/systemd/system/dinkydb.service unit cleanly.
+  if [ -f /etc/systemd/system/dinkydb.service ] && [ ! -L /etc/systemd/system/dinkydb.service ] \
+    && [ -f /lib/systemd/system/dinkydb.service ] \
+    && grep -q '/usr/local/bin/dinky' /etc/systemd/system/dinkydb.service 2>/dev/null; then
+    rm -f /etc/systemd/system/dinkydb.service
+    if [ -L /etc/systemd/system/multi-user.target.wants/dinkydb.service ]; then
+      ln -sf /lib/systemd/system/dinkydb.service /etc/systemd/system/multi-user.target.wants/dinkydb.service
+    fi
+  fi
 fi
 
 if command -v ldconfig >/dev/null 2>&1; then
@@ -35,5 +45,10 @@ fi
 
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
-  systemctl try-restart dinkydb.service || true
+  if systemctl is-active --quiet dinkydb.service || systemctl is-failed --quiet dinkydb.service; then
+    systemctl reset-failed dinkydb.service 2>/dev/null || true
+    systemctl restart dinkydb.service || true
+  else
+    systemctl try-restart dinkydb.service || true
+  fi
 fi
