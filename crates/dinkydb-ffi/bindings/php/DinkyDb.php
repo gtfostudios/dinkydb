@@ -13,7 +13,7 @@ use RuntimeException;
  * PHP 8.2+ FFI wrapper around libdinkydb_ffi.so.
  *
  * Requires ext-ffi enabled. Automatically frees JSON buffers returned by
- * dinky_exec_json() and closes the database handle on destruction.
+ * dinky_exec_json() / dinky_exec_params_json() and closes the database handle on destruction.
  */
 final class DinkyDb
 {
@@ -25,6 +25,7 @@ final class DinkyDb
         int64_t dinky_rekey(DinkyHandle *handle, const uint8_t *old_key_ptr, size_t old_key_len, const uint8_t *new_key_ptr, size_t new_key_len);
         void dinky_close(DinkyHandle *handle);
         char *dinky_exec_json(DinkyHandle *handle, const char *sql_utf8);
+        char *dinky_exec_params_json(DinkyHandle *handle, const char *sql_utf8, const char *params_json_utf8);
         int64_t dinky_checkpoint(DinkyHandle *handle);
         const char *dinky_last_error(void);
         void dinky_free_string(char *ptr);
@@ -149,6 +150,9 @@ final class DinkyDb
         $lib = $libraryPath ?? 'libdinkydb_ffi.so';
         $ffi = FFI::cdef(self::CDEF, $lib);
         $ptr = $ffi->dinky_version();
+        if (is_string($ptr)) {
+            return $ptr;
+        }
         return ($ptr === null || FFI::isNull($ptr)) ? '' : FFI::string($ptr);
     }
 
@@ -164,6 +168,35 @@ final class DinkyDb
         if ($ptr === null || FFI::isNull($ptr)) {
             $err = self::readLastError($this->ffi);
             throw new RuntimeException($err !== '' ? $err : 'dinky_exec_json returned null.');
+        }
+
+        try {
+            $raw = FFI::string($ptr);
+        } finally {
+            $this->ffi->dinky_free_string($ptr);
+        }
+
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        return $decoded;
+    }
+
+    /**
+     * Executes SQL with strictly bound positional (?) or indexed ($1) parameters.
+     *
+     * Supported parameter values: null, bool, int, float, string, or ['blob_b64' => base64_encode($bytes)].
+     *
+     * @param list<mixed> $params
+     * @return array<string, mixed>
+     */
+    public function execParams(string $sql, array $params = []): array
+    {
+        $handle = $this->requireHandle();
+        $paramsJson = json_encode(array_values($params), JSON_THROW_ON_ERROR);
+        $ptr = $this->ffi->dinky_exec_params_json($handle, $sql, $paramsJson);
+        if ($ptr === null || FFI::isNull($ptr)) {
+            $err = self::readLastError($this->ffi);
+            throw new RuntimeException($err !== '' ? $err : 'dinky_exec_params_json returned null.');
         }
 
         try {
@@ -228,6 +261,9 @@ final class DinkyDb
     private static function readLastError(FFI $ffi): string
     {
         $ptr = $ffi->dinky_last_error();
+        if (is_string($ptr)) {
+            return $ptr;
+        }
         if ($ptr === null || FFI::isNull($ptr)) {
             return '';
         }

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::thread;
 
 use dinkydb_ffi::{
-    dinky_checkpoint, dinky_close, dinky_exec_json, dinky_free_string, dinky_last_error,
-    dinky_open, dinky_open_encrypted, dinky_rekey, dinky_version, DinkyHandle,
+    dinky_checkpoint, dinky_close, dinky_exec_json, dinky_exec_params_json, dinky_free_string,
+    dinky_last_error, dinky_open, dinky_open_encrypted, dinky_rekey, dinky_version, DinkyHandle,
 };
 use serde_json::Value;
 
@@ -56,6 +56,17 @@ unsafe fn exec_and_parse(handle: *mut DinkyHandle, sql: &str) -> Value {
     let sql_c = CString::new(sql).unwrap();
     let ptr = dinky_exec_json(handle, sql_c.as_ptr());
     assert!(!ptr.is_null(), "dinky_exec_json returned null");
+    let text = read_cstr(ptr);
+    dinky_free_string(ptr);
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON '{text}': {e}"))
+}
+
+// SAFETY: Caller must pass a live `DinkyHandle` pointer from `dinky_open`.
+unsafe fn exec_params_and_parse(handle: *mut DinkyHandle, sql: &str, params: &Value) -> Value {
+    let sql_c = CString::new(sql).unwrap();
+    let params_c = CString::new(params.to_string()).unwrap();
+    let ptr = dinky_exec_params_json(handle, sql_c.as_ptr(), params_c.as_ptr());
+    assert!(!ptr.is_null(), "dinky_exec_params_json returned null");
     let text = read_cstr(ptr);
     dinky_free_string(ptr);
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON '{text}': {e}"))
@@ -354,5 +365,180 @@ fn encrypted_open_and_rekey_roundtrip_and_guards() {
             "unexpected error: '{err}'"
         );
         dinky_close(hp);
+    }
+}
+
+#[test]
+fn exec_params_typed_values_sqli_safety_and_last_auto_id() {
+    let tmp = TempDb::new("exec_params");
+    let path = tmp.path_cstr();
+    // SAFETY: Exercises C ABI functions with valid NUL-terminated CStrings and a handle owned by this test.
+    unsafe {
+        let h = dinky_open(path.as_ptr(), ptr::null());
+        assert!(
+            !h.is_null(),
+            "dinky_open failed: {}",
+            read_cstr(dinky_last_error())
+        );
+
+        let r = exec_and_parse(
+            h,
+            "CREATE TABLE items (\
+                id INTEGER PRIMARY KEY AUTO_INCREMENT, \
+                name TEXT NOT NULL, \
+                qty INT, \
+                price FLOAT, \
+                active BOOL, \
+                note TEXT, \
+                raw_data BLOB\
+            )",
+        );
+        assert_eq!(r["ok"], Value::Bool(true), "create failed: {r}");
+
+        // 1. Insert typed values via positional `?` parameters and verify `affected` + `last_auto_id`.
+        let r = exec_params_and_parse(
+            h,
+            "INSERT INTO items (name, qty, price, active, note, raw_data) VALUES (?, ?, ?, ?, ?, ?)",
+            &serde_json::json!(["widget", 42, 19.75, true, null, {"blob_b64": "AQID/w=="}]),
+        );
+        assert_eq!(r["ok"], Value::Bool(true), "insert 1 failed: {r}");
+        assert_eq!(r["affected"], Value::from(1));
+        assert_eq!(r["rows_affected"], Value::from(1));
+        assert_eq!(r["last_auto_id"], Value::from(1));
+
+        // 2. Insert SQLi payload & quote/backslash characters; must be stored verbatim, never executed.
+        let sqli = "O'Reilly'; DROP TABLE items; -- \" \\ \n \t ' OR '1'='1";
+        let r = exec_params_and_parse(
+            h,
+            "INSERT INTO items (name, qty, price, active, note, raw_data) VALUES (?, ?, ?, ?, ?, ?)",
+            &serde_json::json!([sqli, -9007199254740991i64, -0.5, false, "second", null]),
+        );
+        assert_eq!(r["ok"], Value::Bool(true), "insert 2 failed: {r}");
+        assert_eq!(r["affected"], Value::from(1));
+        assert_eq!(r["last_auto_id"], Value::from(2));
+
+        // 3. SELECT with bound SQLi payload matches only the literal row, not all rows.
+        let r = exec_params_and_parse(
+            h,
+            "SELECT id, name, qty, price, active, note, raw_data FROM items WHERE name = ?",
+            &serde_json::json!([sqli]),
+        );
+        assert_eq!(r["ok"], Value::Bool(true), "select sqli failed: {r}");
+        assert_eq!(r["affected"], Value::from(0));
+        assert_eq!(r["last_auto_id"], Value::from(0));
+        let rows = r["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            serde_json::json!([2, sqli, -9007199254740991i64, -0.5, false, "second", null])
+        );
+
+        // 4. Verify blob_b64 + NULL + bool + float round-trip on row 1.
+        let r = exec_params_and_parse(
+            h,
+            "SELECT id, name, qty, price, active, note, raw_data FROM items WHERE id = ?",
+            &serde_json::json!([1]),
+        );
+        assert_eq!(r["ok"], Value::Bool(true), "select 1 failed: {r}");
+        assert_eq!(
+            r["rows"],
+            serde_json::json!([[1, "widget", 42, 19.75, true, null, "010203ff"]])
+        );
+
+        // 5. UPDATE with bound parameters reports exact `affected` / `rows_affected`.
+        let r = exec_params_and_parse(
+            h,
+            "UPDATE items SET qty = ?, note = ? WHERE active = ?",
+            &serde_json::json!([100, "updated", true]),
+        );
+        assert_eq!(r["ok"], Value::Bool(true), "update failed: {r}");
+        assert_eq!(r["affected"], Value::from(1));
+        assert_eq!(r["rows_affected"], Value::from(1));
+
+        // 6. NULL params_json pointer works as empty parameter array.
+        let sql_c = CString::new("SELECT COUNT(*) FROM items").unwrap();
+        let ptr = dinky_exec_params_json(h, sql_c.as_ptr(), ptr::null());
+        let json: Value = serde_json::from_str(&read_cstr(ptr)).unwrap();
+        dinky_free_string(ptr);
+        assert_eq!(json["ok"], Value::Bool(true));
+        assert_eq!(json["rows"], serde_json::json!([[2]]));
+
+        // 7. Validation errors return structured error JSON and set dinky_last_error().
+        let bad_params = [
+            "{\"not\": \"an array\"}",
+            "[{\"unknown_obj\": 1}]",
+            "[{\"blob_b64\": \"!!!not-base64!!!\"}]",
+            "[[1, 2]]",
+            "not json",
+        ];
+        for raw in bad_params {
+            let sql_c = CString::new("SELECT ?").unwrap();
+            let p_c = CString::new(raw).unwrap();
+            let ptr = dinky_exec_params_json(h, sql_c.as_ptr(), p_c.as_ptr());
+            let j: Value = serde_json::from_str(&read_cstr(ptr)).unwrap();
+            dinky_free_string(ptr);
+            assert_eq!(j["ok"], Value::Bool(false), "expected error for {raw}: {j}");
+            assert!(!j["error"].as_str().unwrap().is_empty());
+            assert_eq!(read_cstr(dinky_last_error()), j["error"].as_str().unwrap());
+        }
+
+        dinky_close(h);
+    }
+}
+
+#[test]
+fn exec_params_transactions_commit_rollback_and_savepoint() {
+    let tmp = TempDb::new("exec_params_tx");
+    let path = tmp.path_cstr();
+    // SAFETY: Exercises C ABI functions with valid NUL-terminated CStrings and a handle owned by this test.
+    unsafe {
+        let h = dinky_open(path.as_ptr(), ptr::null());
+        assert!(!h.is_null());
+
+        let r = exec_and_parse(
+            h,
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY AUTO_INCREMENT, label TEXT NOT NULL)",
+        );
+        assert_eq!(r["ok"], Value::Bool(true));
+
+        // 1. BEGIN + INSERT + ROLLBACK leaves table empty.
+        assert_eq!(exec_and_parse(h, "BEGIN")["ok"], Value::Bool(true));
+        let r = exec_params_and_parse(
+            h,
+            "INSERT INTO ledger (label) VALUES (?)",
+            &serde_json::json!(["rolled-back"]),
+        );
+        assert_eq!(r["ok"], Value::Bool(true));
+        assert_eq!(exec_and_parse(h, "ROLLBACK")["ok"], Value::Bool(true));
+
+        let r = exec_and_parse(h, "SELECT COUNT(*) FROM ledger");
+        assert_eq!(r["rows"], serde_json::json!([[0]]));
+
+        // 2. BEGIN + SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT preserves only pre-savepoint row.
+        assert_eq!(exec_and_parse(h, "BEGIN")["ok"], Value::Bool(true));
+        let r = exec_params_and_parse(
+            h,
+            "INSERT INTO ledger (label) VALUES (?)",
+            &serde_json::json!(["kept"]),
+        );
+        assert_eq!(r["ok"], Value::Bool(true));
+        assert_eq!(exec_and_parse(h, "SAVEPOINT sp1")["ok"], Value::Bool(true));
+        let r = exec_params_and_parse(
+            h,
+            "INSERT INTO ledger (label) VALUES (?)",
+            &serde_json::json!(["discarded"]),
+        );
+        assert_eq!(r["ok"], Value::Bool(true));
+        assert_eq!(
+            exec_and_parse(h, "ROLLBACK TO SAVEPOINT sp1")["ok"],
+            Value::Bool(true)
+        );
+        assert_eq!(exec_and_parse(h, "COMMIT")["ok"], Value::Bool(true));
+
+        let r = exec_and_parse(h, "SELECT label FROM ledger ORDER BY id");
+        assert_eq!(r["ok"], Value::Bool(true));
+        assert_eq!(r["rows"], serde_json::json!([["kept"]]));
+
+        dinky_close(h);
     }
 }

@@ -8,7 +8,8 @@
  *     the next dinkydb call on the same thread.
  *
  * Memory ownership:
- *   - Strings returned by dinky_exec_json() MUST be released with dinky_free_string().
+ *   - Strings returned by dinky_exec_json() and dinky_exec_params_json() MUST
+ *     be released with dinky_free_string().
  *   - Strings returned by dinky_version() and dinky_last_error() are borrowed and
  *     MUST NOT be freed.
  *   - Handles returned by dinky_open() MUST be released once with dinky_close().
@@ -84,12 +85,26 @@ void dinky_close(DinkyHandle *handle);
 /**
  * Executes one or more semicolon-separated SQL statements and returns a newly
  * allocated NUL-terminated UTF-8 JSON string:
- *   Success: {"ok":true,"columns":[...],"rows":[...],"rows_affected":N,"explain":"..."}
+ *   Success: {"ok":true,"columns":[...],"rows":[...],"rows_affected":N,"affected":N,"last_auto_id":N,"explain":"..."}
  *   Error:   {"ok":false,"error":"..."}
  *
  * Caller MUST free the returned pointer with dinky_free_string().
  */
 char *dinky_exec_json(DinkyHandle *handle, const char *sql_utf8);
+
+/**
+ * Executes SQL with strictly bound positional (?) or indexed ($1) parameters
+ * encoded as a UTF-8 JSON array (null, bool, int, float, string, or
+ * {"blob_b64":"..."}). Passing NULL for params_json_utf8 binds no parameters.
+ *
+ * Returns the same JSON envelope as dinky_exec_json().
+ * Caller MUST free the returned pointer with dinky_free_string().
+ */
+char *dinky_exec_params_json(
+    DinkyHandle *handle,
+    const char *sql_utf8,
+    const char *params_json_utf8
+);
 
 /**
  * Checkpoints committed MVCC state into the main .dinky file and truncates WAL.
@@ -104,7 +119,7 @@ int64_t dinky_checkpoint(DinkyHandle *handle);
 const char *dinky_last_error(void);
 
 /**
- * Frees a string previously allocated by dinky_exec_json().
+ * Frees a string previously allocated by dinky_exec_json() or dinky_exec_params_json().
  * Passing NULL is a safe no-op.
  */
 void dinky_free_string(char *ptr);

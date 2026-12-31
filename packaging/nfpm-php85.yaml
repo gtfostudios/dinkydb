@@ -1,0 +1,29 @@
+name: "php8.5-dinkydb"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+section: "php"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Native Rust Zend PHP 8.5 NTS extension (dinkydb.so) for DinkyDB DNKY v2 RPC"
+homepage: "https://github.com/gtfostudios/dinkydb"
+license: "MIT OR Apache-2.0"
+depends:
+  - php8.5-common
+recommends:
+  - dinkydb
+
+contents:
+  - src: "${PKG_PHP_SO}"
+    dst: "/usr/lib/php/20250925/dinkydb.so"
+    file_info:
+      mode: 0644
+  - src: "./packaging/dinkydb.ini"
+    dst: "/etc/php/8.5/mods-available/dinkydb.ini"
+    type: "config|noreplace"
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: "./packaging/postinstall-php85.sh"
+  preremove: "./packaging/preremove-php85.sh"

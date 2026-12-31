@@ -204,6 +204,14 @@ fn wal_path_for(db_path: &Path) -> PathBuf {
 }
 
 pub(crate) fn exec_handle_json(handle: &DinkyHandle, sql: &str) -> String {
+    exec_handle_params_json(handle, sql, &[])
+}
+
+pub(crate) fn exec_handle_params_json(
+    handle: &DinkyHandle,
+    sql: &str,
+    params: &[Value],
+) -> String {
     let guard = match handle.inner.lock() {
         Ok(g) => g,
         Err(_) => {
@@ -212,10 +220,11 @@ pub(crate) fn exec_handle_json(handle: &DinkyHandle, sql: &str) -> String {
             return error_json(msg);
         }
     };
-    match guard.engine.execute_sql(sql) {
+    match guard.engine.execute_sql_with_params(sql, params) {
         Ok(res) => {
+            let last_auto_id = guard.engine.last_insert_id();
             clear_last_error();
-            exec_result_to_json(&res)
+            exec_result_to_json(&res, last_auto_id)
         }
         Err(err) => {
             let msg = err.to_string();
@@ -223,6 +232,112 @@ pub(crate) fn exec_handle_json(handle: &DinkyHandle, sql: &str) -> String {
             error_json(&msg)
         }
     }
+}
+
+pub(crate) fn parse_params_json(params_json: &str) -> Result<Vec<Value>, String> {
+    let parsed: JsonValue = serde_json::from_str(params_json)
+        .map_err(|e| format!("invalid params JSON: {e}"))?;
+    let JsonValue::Array(items) = parsed else {
+        return Err("params_json must be a JSON array".to_string());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let val = json_to_value(item).map_err(|e| format!("param[{idx}]: {e}"))?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn json_to_value(val: JsonValue) -> Result<Value, String> {
+    match val {
+        JsonValue::Null => Ok(Value::Null),
+        JsonValue::Bool(b) => Ok(Value::Bool(b)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Value::Int(i))
+            } else if n.is_u64() {
+                Err("integer parameter exceeds signed 64-bit range".to_string())
+            } else if let Some(f) = n.as_f64() {
+                Ok(Value::Float(f))
+            } else {
+                Err("unsupported numeric parameter".to_string())
+            }
+        }
+        JsonValue::String(s) => Ok(Value::Text(s)),
+        JsonValue::Object(map) => {
+            if map.len() == 1 {
+                if let Some(JsonValue::String(b64)) = map.get("blob_b64") {
+                    return decode_base64(b64).map(Value::Blob);
+                }
+            }
+            Err("unsupported object parameter: expected {\"blob_b64\": \"...\"}".to_string())
+        }
+        JsonValue::Array(_) => {
+            Err("nested JSON arrays are not supported as scalar SQL parameters".to_string())
+        }
+    }
+}
+
+/// Decodes standard RFC 4648 base64 (with optional `=` padding) into raw bytes.
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 == 1 {
+        return Err("invalid base64 length".to_string());
+    }
+
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3 + 3);
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'=' {
+            if qlen < 2 {
+                return Err(format!("unexpected base64 padding at offset {i}"));
+            }
+            // Only trailing '=' padding is permitted (at most 2 chars completing a 4-char quantum).
+            let remaining = bytes.len() - i;
+            if remaining > 4 - qlen || !bytes[i..].iter().all(|&c| c == b'=') {
+                return Err(format!("invalid base64 padding at offset {i}"));
+            }
+            break;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("invalid base64 byte 0x{b:02x} at offset {i}")),
+        };
+        quad[qlen] = v;
+        qlen += 1;
+        if qlen == 4 {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+            out.push((quad[2] << 6) | quad[3]);
+            qlen = 0;
+        }
+    }
+
+    match qlen {
+        0 => {}
+        2 => {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+        }
+        3 => {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+        }
+        _ => return Err("invalid base64 trailing quantum".to_string()),
+    }
+
+    Ok(out)
 }
 
 pub(crate) fn checkpoint_handle(handle: &DinkyHandle) -> Result<i64, String> {
@@ -245,8 +360,8 @@ pub(crate) fn error_json(message: &str) -> String {
     .to_string()
 }
 
-fn exec_result_to_json(result: &ExecResult) -> String {
-    let mut map = Map::with_capacity(5);
+fn exec_result_to_json(result: &ExecResult, last_auto_id: u64) -> String {
+    let mut map = Map::with_capacity(7);
     map.insert("ok".to_string(), JsonValue::Bool(true));
 
     match result {
@@ -257,6 +372,8 @@ fn exec_result_to_json(result: &ExecResult) -> String {
             );
             map.insert("rows".to_string(), rows_to_json(rows));
             map.insert("rows_affected".to_string(), JsonValue::Number(0.into()));
+            map.insert("affected".to_string(), JsonValue::Number(0.into()));
+            map.insert("last_auto_id".to_string(), JsonValue::Number(0.into()));
             map.insert("explain".to_string(), JsonValue::String(String::new()));
         }
         ExecResult::Affected { count, returning } => {
@@ -270,9 +387,18 @@ fn exec_result_to_json(result: &ExecResult) -> String {
                 map.insert("columns".to_string(), JsonValue::Array(Vec::new()));
                 map.insert("rows".to_string(), JsonValue::Array(Vec::new()));
             }
+            let affected_num = *count as u64;
             map.insert(
                 "rows_affected".to_string(),
-                JsonValue::Number((*count as u64).into()),
+                JsonValue::Number(affected_num.into()),
+            );
+            map.insert(
+                "affected".to_string(),
+                JsonValue::Number(affected_num.into()),
+            );
+            map.insert(
+                "last_auto_id".to_string(),
+                JsonValue::Number(last_auto_id.into()),
             );
             map.insert("explain".to_string(), JsonValue::String(String::new()));
         }
@@ -280,12 +406,16 @@ fn exec_result_to_json(result: &ExecResult) -> String {
             map.insert("columns".to_string(), JsonValue::Array(Vec::new()));
             map.insert("rows".to_string(), JsonValue::Array(Vec::new()));
             map.insert("rows_affected".to_string(), JsonValue::Number(0.into()));
+            map.insert("affected".to_string(), JsonValue::Number(0.into()));
+            map.insert("last_auto_id".to_string(), JsonValue::Number(0.into()));
             map.insert("explain".to_string(), JsonValue::String(text.clone()));
         }
         ExecResult::Ok(msg) => {
             map.insert("columns".to_string(), JsonValue::Array(Vec::new()));
             map.insert("rows".to_string(), JsonValue::Array(Vec::new()));
             map.insert("rows_affected".to_string(), JsonValue::Number(0.into()));
+            map.insert("affected".to_string(), JsonValue::Number(0.into()));
+            map.insert("last_auto_id".to_string(), JsonValue::Number(0.into()));
             map.insert("explain".to_string(), JsonValue::String(msg.clone()));
         }
     }
@@ -597,7 +727,7 @@ pub unsafe extern "C" fn dinky_close(handle: *mut DinkyHandle) {
 /// NUL-terminated UTF-8 JSON string.
 ///
 /// Success payload:
-/// `{"ok":true,"columns":[...],"rows":[...],"rows_affected":N,"explain":"..."}`
+/// `{"ok":true,"columns":[...],"rows":[...],"rows_affected":N,"affected":N,"last_auto_id":N,"explain":"..."}`
 /// Error payload:
 /// `{"ok":false,"error":"..."}`
 ///
@@ -628,6 +758,77 @@ pub unsafe extern "C" fn dinky_exec_json(
         // SAFETY: Caller guarantees `handle` is valid and live for the duration of this call.
         let handle_ref = unsafe { &*handle };
         let json = exec_handle_json(handle_ref, sql);
+        string_into_raw(json)
+    }));
+
+    match res {
+        Ok(ptr) => ptr,
+        Err(payload) => {
+            let msg = panic_message(payload);
+            set_last_error(&msg);
+            string_into_raw(error_json(&msg))
+        }
+    }
+}
+
+/// Executes SQL with strictly bound positional (`?`) or indexed (`$1`) parameters passed as a
+/// UTF-8 JSON array (`null`, bool, int, float, string, or `{"blob_b64":"..."}`).
+///
+/// Parameters are bound directly inside `QueryEngine::execute_sql_with_params` with zero SQL
+/// string interpolation. Passing `NULL` for `params_json_utf8` binds an empty parameter slice.
+///
+/// Success payload:
+/// `{"ok":true,"columns":[...],"rows":[...],"rows_affected":N,"affected":N,"last_auto_id":N,"explain":"..."}`
+/// Error payload:
+/// `{"ok":false,"error":"..."}`
+///
+/// The caller MUST release the returned pointer using [`dinky_free_string`].
+///
+/// # Safety
+/// - `handle` must be `NULL` or a valid live pointer from [`dinky_open`].
+/// - `sql_utf8` must be `NULL` or a valid NUL-terminated UTF-8 string.
+/// - `params_json_utf8` must be `NULL` or a valid NUL-terminated UTF-8 JSON array string.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn dinky_exec_params_json(
+    handle: *mut DinkyHandle,
+    sql_utf8: *const c_char,
+    params_json_utf8: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            let msg = "database handle is null";
+            set_last_error(msg);
+            return string_into_raw(error_json(msg));
+        }
+        let sql = match cstr_ptr_to_str(sql_utf8, "sql") {
+            Ok(s) => s,
+            Err(msg) => {
+                set_last_error(&msg);
+                return string_into_raw(error_json(&msg));
+            }
+        };
+        let params = if params_json_utf8.is_null() {
+            Vec::new()
+        } else {
+            let params_str = match cstr_ptr_to_str(params_json_utf8, "params_json") {
+                Ok(s) => s,
+                Err(msg) => {
+                    set_last_error(&msg);
+                    return string_into_raw(error_json(&msg));
+                }
+            };
+            match parse_params_json(params_str) {
+                Ok(v) => v,
+                Err(msg) => {
+                    set_last_error(&msg);
+                    return string_into_raw(error_json(&msg));
+                }
+            }
+        };
+        // SAFETY: Caller guarantees `handle` is valid and live for the duration of this call.
+        let handle_ref = unsafe { &*handle };
+        let json = exec_handle_params_json(handle_ref, sql, &params);
         string_into_raw(json)
     }));
 
@@ -692,13 +893,14 @@ pub unsafe extern "C" fn dinky_last_error() -> *const c_char {
     res.unwrap_or_else(|_| EMPTY_CSTR.as_ptr().cast::<c_char>())
 }
 
-/// Releases a NUL-terminated string previously allocated by [`dinky_exec_json`].
+/// Releases a NUL-terminated string previously allocated by [`dinky_exec_json`] or
+/// [`dinky_exec_params_json`].
 ///
 /// Passing `NULL` is a safe no-op.
 ///
 /// # Safety
-/// - `ptr` must be `NULL` or a unique pointer returned by [`dinky_exec_json`] that has not
-///   already been freed.
+/// - `ptr` must be `NULL` or a unique pointer returned by [`dinky_exec_json`] or
+///   [`dinky_exec_params_json`] that has not already been freed.
 /// - Never pass pointers returned by [`dinky_version`] or [`dinky_last_error`].
 #[allow(unsafe_code)]
 #[no_mangle]
@@ -707,7 +909,7 @@ pub unsafe extern "C" fn dinky_free_string(ptr: *mut c_char) {
         return;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` in `dinky_exec_json`.
+        // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` in `dinky_exec*_json`.
         unsafe {
             drop(CString::from_raw(ptr));
         }

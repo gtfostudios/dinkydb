@@ -1,4 +1,5 @@
 /target/
+/dist/
 *.dinky
 *.dinky.wal
 *.sqlite
