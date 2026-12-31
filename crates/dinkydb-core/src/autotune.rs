@@ -395,8 +395,8 @@ pub fn compute_autotune_plan(
         .unwrap_or_else(|| (eff_cpus * 2).clamp(2, 32));
     let query_mem_pool_bytes = ((total_budget_mib.saturating_mul(MIB as usize) * 16) / 100)
         .clamp(4 * MIB as usize, 4 * GIB as usize);
-    let auto_work_mem = (query_mem_pool_bytes / max_active_queries.max(1))
-        .clamp(1 * MIB as usize, 64 * MIB as usize);
+    let auto_work_mem =
+        (query_mem_pool_bytes / max_active_queries.max(1)).clamp(MIB as usize, 64 * MIB as usize);
     let work_mem_bytes = overrides.work_mem_bytes.unwrap_or(auto_work_mem);
 
     // 5. Derive `max_connections` and `max_open_dbs` strictly within `RLIMIT_NOFILE` and stack RAM.
@@ -425,7 +425,10 @@ pub fn compute_autotune_plan(
             StorageClass::Nvme | StorageClass::Tmpfs => 128 * MIB,
             _ => 64 * MIB,
         };
-        by_budget.min(by_db).min(storage_cap).clamp(4 * MIB, 128 * MIB)
+        by_budget
+            .min(by_db)
+            .min(storage_cap)
+            .clamp(4 * MIB, 128 * MIB)
     };
     let checkpoint_wal_bytes = overrides.checkpoint_wal_bytes.unwrap_or(auto_wal_bytes);
     let checkpoint_interval_secs = match resources.storage_class {
@@ -451,9 +454,7 @@ pub fn compute_autotune_plan(
         IoEngineMode::Posix => false,
         IoEngineMode::IoUringDirect => true,
         IoEngineMode::Auto => {
-            let memlock_ok = resources
-                .rlimit_memlock_bytes
-                .is_none_or(|b| b >= 64 * MIB);
+            let memlock_ok = resources.rlimit_memlock_bytes.is_none_or(|b| b >= 64 * MIB);
             let db_count_ok = workload.db_count <= 6 && max_open_dbs <= 16;
             let media_ok = matches!(
                 resources.storage_class,
@@ -880,7 +881,11 @@ mod tests {
             AutoTuneOverrides::default(),
         );
         assert!(plan.resources.cgroup_capped);
-        assert!(plan.total_budget_mib <= 96, "budget={}", plan.total_budget_mib);
+        assert!(
+            plan.total_budget_mib <= 96,
+            "budget={}",
+            plan.total_budget_mib
+        );
         assert!(plan.rss_hard_limit_bytes < 192 * MIB);
         assert!(!plan.prefer_uring, "multi-DB server prefers lockless posix");
         assert!(plan.max_open_dbs >= 16);

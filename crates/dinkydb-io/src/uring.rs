@@ -605,6 +605,21 @@ impl IoUringFileIo {
     }
 }
 
+impl Drop for IoUringFileIo {
+    fn drop(&mut self) {
+        // Explicitly unregister fixed files and unlock the advisory OS file lock synchronously
+        // so immediate reopen after `Drop` never races with asynchronous kernel `io_uring`
+        // fixed-file refcount teardown.
+        if let Ok(mut st) = self.state.lock() {
+            if st.has_fixed_fd {
+                let _ = st.ring.submitter().unregister_files();
+                st.has_fixed_fd = false;
+            }
+        }
+        let _ = self.file.unlock();
+    }
+}
+
 impl StorageIo for IoUringFileIo {
     #[inline]
     fn page_size(&self) -> usize {

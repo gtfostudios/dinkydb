@@ -101,8 +101,12 @@ pub fn open_best_io(
 ) -> Result<Arc<dyn StorageIo>, IoError> {
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     if prefer_uring {
-        if let Ok(uring_io) = IoUringFileIo::open(path, page_size) {
-            return Ok(Arc::new(uring_io));
+        match IoUringFileIo::open(path, page_size) {
+            Ok(uring_io) => return Ok(Arc::new(uring_io)),
+            Err(IoError::Os(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(IoError::Os(e));
+            }
+            Err(_) => {}
         }
     }
     #[cfg(not(all(target_os = "linux", feature = "io-uring")))]

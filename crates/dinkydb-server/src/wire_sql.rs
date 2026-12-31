@@ -36,13 +36,13 @@ use dinkydb::{
     ExecError, ExecResult, FrameBudget, HostResources, IoEngineMode, NamedProfile, QueryEngine,
     Value,
 };
+use dinkydb_sec::{
+    ct_eq, ct_eq_str, ensure_confined_path, fill_entropy_bytes, validate_relative_path,
+};
 use dinkydb_sql::{
     BinaryOp, DataType, Expr, FunctionArg, InsertSource, Literal, OrderByExpr, ParamRef, Query,
     SchemaCatalog, SelectItem, SelectStmt, SetExpr, SortOrder, Statement, TableFactor, TableSchema,
     UnaryOp,
-};
-use dinkydb_sec::{
-    ct_eq, ct_eq_str, ensure_confined_path, fill_entropy_bytes, validate_relative_path,
 };
 
 use crate::client::DEFAULT_DINKY_RPC_PORT;
@@ -486,7 +486,9 @@ impl ServerShared {
         if self.max_open_dbs > 0 && guard.len() >= self.max_open_dbs {
             let victim_name = guard
                 .iter()
-                .filter(|(_, e)| Arc::strong_count(e) == 1 && e.db.engine().active_snapshot_count() == 0)
+                .filter(|(_, e)| {
+                    Arc::strong_count(e) == 1 && e.db.engine().active_snapshot_count() == 0
+                })
                 .min_by_key(|(_, e)| e.last_used_ms.load(Ordering::Relaxed))
                 .map(|(name, _)| name.clone());
             if let Some(vname) = victim_name {
@@ -1682,11 +1684,7 @@ fn serve_rpc_connection<R: Read, W: Write>(
     while !shutdown.load(Ordering::Acquire) {
         let (op, flags) = match crate::protocol::read_frame_into(&mut reader, &mut rx_buf) {
             Ok(frame) => {
-                let now = Instant::now();
-                last_activity = now;
-                if session.in_tx {
-                    tx_last_activity = Some(now);
-                }
+                last_activity = Instant::now();
                 frame
             }
             Err(ServerError::Io(ref err))
@@ -1701,8 +1699,7 @@ fn serve_rpc_connection<R: Read, W: Write>(
                 // can never pin `min_active_snapshot()` and starve MVCC GC / WAL truncation.
                 if session.in_tx
                     && !shared.idle_in_tx_timeout.is_zero()
-                    && tx_last_activity
-                        .is_some_and(|t| t.elapsed() >= shared.idle_in_tx_timeout)
+                    && tx_last_activity.is_some_and(|t| t.elapsed() >= shared.idle_in_tx_timeout)
                 {
                     if let Some(ref engine) = session.engine {
                         let _ = engine.execute_sql("ROLLBACK");
