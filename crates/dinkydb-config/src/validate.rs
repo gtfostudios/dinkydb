@@ -62,7 +62,10 @@ impl ValidationReport {
 
     pub fn require_tls_min_version(&mut self, field: &str, value: &str) {
         if !matches!(value, "1.2" | "1.3") {
-            self.push(field, format!("unsupported TLS minimum {value:?}; use \"1.2\" or \"1.3\""));
+            self.push(
+                field,
+                format!("unsupported TLS minimum {value:?}; use \"1.2\" or \"1.3\""),
+            );
         }
     }
 

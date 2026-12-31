@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dinkydb_sec::{blake3_bytes, ct_eq, fill_entropy_bytes, open_envelope, seal_envelope, SecretKey};
+use dinkydb_sec::{
+    blake3_bytes, ct_eq, fill_entropy_bytes, open_envelope, seal_envelope, SecretKey,
+};
 use zeroize::Zeroize;
 
 use crate::SyncError;

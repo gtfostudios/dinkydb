@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet};
 
 use dinkydb_core::Value;
 use dinkydb_json::MAX_DEPTH as MAX_JSON_DEPTH;
+use dinkydb_json_tape::{Document, ParseOptions, ParsedNumber, ValueKind, ValueRef};
 use dinkydb_search::bm25::tokenize;
 use dinkydb_search::decode_vector_value;
 use dinkydb_search::rabitq::{exact_cosine, exact_l2_sq};
-use dinkydb_json_tape::{Document, ParseOptions, ParsedNumber, ValueKind, ValueRef};
 
 use crate::error::ExecError;
 use crate::expr::value_type_name;

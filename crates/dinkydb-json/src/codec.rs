@@ -5,12 +5,12 @@
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
-use dinkydb_json_tape::format_jcs_number;
 use dinkydb_codec::columnar::alp::AlpBlock;
 use dinkydb_codec::columnar::fastlanes::{for_each_u64_fastlanes, FL_TILE_LEN};
 use dinkydb_codec::columnar::fsst::DictFsstBlock;
 use dinkydb_codec::columnar::roaring::RoaringBitmap;
 use dinkydb_codec::columnar::AdaptiveIntBlock;
+use dinkydb_json_tape::format_jcs_number;
 
 /// Rows packed into each dense compressed subcolumn chunk (aligned to FastLanes 1024-lane tiles).
 pub(crate) const SUBCOL_BLOCK_ROWS: usize = FL_TILE_LEN;

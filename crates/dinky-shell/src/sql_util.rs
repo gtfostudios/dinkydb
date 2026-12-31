@@ -254,22 +254,84 @@ pub fn highlight_sql_line(line: &str, use_color: bool) -> String {
 fn is_extra_sql_keyword(w: &str) -> bool {
     matches!(
         w.to_ascii_lowercase().as_str(),
-        "show" | "describe" | "desc" | "use" | "tables" | "databases" | "vacuum" | "analyze"
-            | "attach" | "detach" | "decimal" | "count" | "sum" | "avg" | "min" | "max"
-            | "coalesce" | "now"
+        "show"
+            | "describe"
+            | "desc"
+            | "use"
+            | "tables"
+            | "databases"
+            | "vacuum"
+            | "analyze"
+            | "attach"
+            | "detach"
+            | "decimal"
+            | "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "coalesce"
+            | "now"
     )
 }
 
 const META_COMMANDS: &[&str] = &[
-    "\\?", "\\help", "\\l", "\\databases", "\\use", "\\c", "\\dt", "\\d", "\\x", "\\format",
-    "\\timing", "\\color", "\\status", "\\explain", "\\clear", "\\i", "\\o", "\\q",
+    "\\?",
+    "\\help",
+    "\\l",
+    "\\databases",
+    "\\use",
+    "\\c",
+    "\\dt",
+    "\\d",
+    "\\x",
+    "\\format",
+    "\\timing",
+    "\\color",
+    "\\status",
+    "\\explain",
+    "\\clear",
+    "\\i",
+    "\\o",
+    "\\q",
 ];
 
 const COMPLETION_KEYWORDS: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE",
-    "TABLE", "INDEX", "VIEW", "LIVE", "DROP", "ALTER", "ORDER BY", "GROUP BY", "HAVING", "LIMIT",
-    "OFFSET", "JOIN", "LEFT JOIN", "INNER JOIN", "DISTINCT", "RETURNING", "EXPLAIN", "BEGIN",
-    "COMMIT", "ROLLBACK", "VACUUM", "ANALYZE", "SHOW TABLES", "SHOW DATABASES", "DESCRIBE",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "INSERT",
+    "INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE",
+    "CREATE",
+    "TABLE",
+    "INDEX",
+    "VIEW",
+    "LIVE",
+    "DROP",
+    "ALTER",
+    "ORDER BY",
+    "GROUP BY",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "JOIN",
+    "LEFT JOIN",
+    "INNER JOIN",
+    "DISTINCT",
+    "RETURNING",
+    "EXPLAIN",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "VACUUM",
+    "ANALYZE",
+    "SHOW TABLES",
+    "SHOW DATABASES",
+    "DESCRIBE",
 ];
 
 /// Returns matching Tab-completion candidates for the token ending at byte offset `cursor`.

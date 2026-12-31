@@ -512,7 +512,8 @@ mod x86_impl {
                 let gt = _mm_cmpgt_ps(v, best_val);
                 let gti = _mm_castps_si128(gt);
                 best_val = _mm_or_ps(_mm_and_ps(gt, v), _mm_andnot_ps(gt, best_val));
-                best_idx = _mm_or_si128(_mm_and_si128(gti, cur_idx), _mm_andnot_si128(gti, best_idx));
+                best_idx =
+                    _mm_or_si128(_mm_and_si128(gti, cur_idx), _mm_andnot_si128(gti, best_idx));
             }
             cur_idx = _mm_add_epi32(cur_idx, step);
             i += 4;
@@ -721,7 +722,11 @@ mod tests {
 
     #[test]
     fn rgb_u8_to_bgr_nchw_matches_scalar_across_lengths() {
-        let scale = [1.0 / (255.0 * 0.229), 1.0 / (255.0 * 0.224), 1.0 / (255.0 * 0.225)];
+        let scale = [
+            1.0 / (255.0 * 0.229),
+            1.0 / (255.0 * 0.224),
+            1.0 / (255.0 * 0.225),
+        ];
         let bias = [-0.485 / 0.229, -0.456 / 0.224, -0.406 / 0.225];
         for n in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 37, 129] {
             let rgb: Vec<u8> = (0..n * 3).map(|i| ((i * 37 + 13) % 256) as u8).collect();
@@ -797,6 +802,9 @@ mod tests {
         unsafe { x86_impl::threshold_f32_gt_bitmask_sse2(&data, 0.3, &mut got) };
         assert_eq!(got, exp);
         // SAFETY: `sse2` is baseline on `x86_64`.
-        assert_eq!(unsafe { x86_impl::argmax_f32_sse2(&data) }, argmax_f32_scalar(&data).unwrap());
+        assert_eq!(
+            unsafe { x86_impl::argmax_f32_sse2(&data) },
+            argmax_f32_scalar(&data).unwrap()
+        );
     }
 }

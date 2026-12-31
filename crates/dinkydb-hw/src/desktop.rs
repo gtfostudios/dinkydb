@@ -78,7 +78,12 @@ pub fn swizzle_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
 
 #[inline]
 pub fn swizzle_bgra_to_rgba_opaque_scalar(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -88,7 +93,12 @@ pub fn swizzle_bgra_to_rgba_opaque_scalar(src: &[u8], dst: &mut [u8]) {
 
 #[inline]
 pub fn swizzle_rgba_to_bgra_scalar(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -171,7 +181,9 @@ impl SimdTileHasher {
         for px in rem_words {
             let w = u32::from_ne_bytes(*px);
             let lane = &mut self.lanes[lane_idx & 7];
-            *lane = lane.wrapping_add(w.wrapping_mul(Self::PRIME)).rotate_left(13);
+            *lane = lane
+                .wrapping_add(w.wrapping_mul(Self::PRIME))
+                .rotate_left(13);
             lane_idx += 1;
         }
         if !tail.is_empty() {
@@ -179,7 +191,9 @@ impl SimdTileHasher {
             pad[..tail.len()].copy_from_slice(tail);
             let w = u32::from_ne_bytes(pad) ^ ((tail.len() as u32) << 24);
             let lane = &mut self.lanes[lane_idx & 7];
-            *lane = lane.wrapping_add(w.wrapping_mul(Self::PRIME)).rotate_left(13);
+            *lane = lane
+                .wrapping_add(w.wrapping_mul(Self::PRIME))
+                .rotate_left(13);
         }
     }
 
@@ -195,7 +209,9 @@ impl SimdTileHasher {
                     chunk[off + 2],
                     chunk[off + 3],
                 ]);
-                *lane = lane.wrapping_add(w.wrapping_mul(Self::PRIME)).rotate_left(13);
+                *lane = lane
+                    .wrapping_add(w.wrapping_mul(Self::PRIME))
+                    .rotate_left(13);
             }
         }
         rem
@@ -212,7 +228,11 @@ impl SimdTileHasher {
         h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         h ^= h >> 31;
-        if h == 0 { 1 } else { h }
+        if h == 0 {
+            1
+        } else {
+            h
+        }
     }
 }
 
@@ -265,8 +285,8 @@ pub fn rgba_to_luma_bt601(rgba: &[u8], out_luma: &mut [u8]) {
 #[inline]
 pub fn rgba_to_luma_bt601_scalar(rgba: &[u8], out_luma: &mut [u8]) {
     for (dst, px) in out_luma.iter_mut().zip(rgba.as_chunks::<4>().0) {
-        *dst = ((77 * u32::from(px[0]) + 150 * u32::from(px[1]) + 29 * u32::from(px[2])) >> 8)
-            as u8;
+        *dst =
+            ((77 * u32::from(px[0]) + 150 * u32::from(px[1]) + 29 * u32::from(px[2])) >> 8) as u8;
     }
 }
 
@@ -504,7 +524,9 @@ pub fn f32_to_i16_pcm_le(src_le: &[u8], dst_le: &mut [u8]) {
     {
         if cpu_caps().avx2 {
             // SAFETY: Cached CPUID verified `avx2`; bounds checked above.
-            unsafe { x86_impl::f32_to_i16_avx2(&src_le[..samples * 4], &mut dst_le[..samples * 2]) };
+            unsafe {
+                x86_impl::f32_to_i16_avx2(&src_le[..samples * 4], &mut dst_le[..samples * 2])
+            };
             return;
         }
         // SAFETY: `sse2` is baseline on `x86_64`.
@@ -550,7 +572,11 @@ mod x86_impl {
             2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8,
             11, 14, 13, 12, 15,
         );
-        let alpha = _mm256_set1_epi32(if force_alpha { 0xFF00_0000_u32 as i32 } else { 0 });
+        let alpha = _mm256_set1_epi32(if force_alpha {
+            0xFF00_0000_u32 as i32
+        } else {
+            0
+        });
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr();
         let len = src.len();
@@ -575,7 +601,11 @@ mod x86_impl {
     #[target_feature(enable = "ssse3")]
     pub(super) unsafe fn swizzle_bgra_rgba_ssse3(src: &[u8], dst: &mut [u8], force_alpha: bool) {
         let shuf = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
-        let alpha = _mm_set1_epi32(if force_alpha { 0xFF00_0000_u32 as i32 } else { 0 });
+        let alpha = _mm_set1_epi32(if force_alpha {
+            0xFF00_0000_u32 as i32
+        } else {
+            0
+        });
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr();
         let len = src.len();
@@ -770,10 +800,14 @@ mod x86_impl {
                 let l21 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p2.add(x).cast::<__m128i>()));
                 let l22 = _mm256_cvtepu8_epi16(b2);
 
-                let gx_pos = _mm256_add_epi16(_mm256_add_epi16(l02, l22), _mm256_slli_epi16::<1>(l12));
-                let gx_neg = _mm256_add_epi16(_mm256_add_epi16(l00, l20), _mm256_slli_epi16::<1>(l10));
-                let gy_pos = _mm256_add_epi16(_mm256_add_epi16(l20, l22), _mm256_slli_epi16::<1>(l21));
-                let gy_neg = _mm256_add_epi16(_mm256_add_epi16(l00, l02), _mm256_slli_epi16::<1>(l01));
+                let gx_pos =
+                    _mm256_add_epi16(_mm256_add_epi16(l02, l22), _mm256_slli_epi16::<1>(l12));
+                let gx_neg =
+                    _mm256_add_epi16(_mm256_add_epi16(l00, l20), _mm256_slli_epi16::<1>(l10));
+                let gy_pos =
+                    _mm256_add_epi16(_mm256_add_epi16(l20, l22), _mm256_slli_epi16::<1>(l21));
+                let gy_neg =
+                    _mm256_add_epi16(_mm256_add_epi16(l00, l02), _mm256_slli_epi16::<1>(l01));
 
                 let mag = _mm256_add_epi16(
                     _mm256_abs_epi16(_mm256_sub_epi16(gx_pos, gx_neg)),
@@ -893,10 +927,10 @@ mod x86_impl {
                 );
                 let s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(d0, ones8), ones16);
                 let s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(d1, ones8), ones16);
-                let m0 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(s0, v_thr)))
-                    as u32;
-                let m1 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(s1, v_thr)))
-                    as u32;
+                let m0 =
+                    _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(s0, v_thr))) as u32;
+                let m1 =
+                    _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(s1, v_thr))) as u32;
                 let mask16 = m0 | (m1 << 8);
                 if mask16 != 0 {
                     let cnt = mask16.count_ones();
@@ -1173,7 +1207,10 @@ mod arm_impl {
                     vand_u8(vceq_u8(a0, base), vceq_u8(a1, base)),
                     vand_u8(
                         vceq_u8(a2, base),
-                        vand_u8(vceq_u8(b0, base), vand_u8(vceq_u8(b1, base), vceq_u8(b2, base))),
+                        vand_u8(
+                            vceq_u8(b0, base),
+                            vand_u8(vceq_u8(b1, base), vceq_u8(b2, base)),
+                        ),
                     ),
                 );
                 if vminv_u8(eq) == 0xff {
@@ -1401,16 +1438,24 @@ mod tests {
     #[test]
     fn swizzle_kernels_match_scalar_across_lengths() {
         for pixels in [0usize, 1, 3, 4, 7, 8, 15, 16, 33, 64, 131] {
-            let src: Vec<u8> = (0..pixels * 4).map(|i| ((i * 53 + 17) & 0xff) as u8).collect();
+            let src: Vec<u8> = (0..pixels * 4)
+                .map(|i| ((i * 53 + 17) & 0xff) as u8)
+                .collect();
             let mut dst_simd = vec![0u8; pixels * 4];
             let mut dst_sc = vec![0u8; pixels * 4];
             swizzle_bgra_to_rgba_opaque(&src, &mut dst_simd);
             swizzle_bgra_to_rgba_opaque_scalar(&src, &mut dst_sc);
-            assert_eq!(dst_simd, dst_sc, "opaque swizzle mismatch at pixels={pixels}");
+            assert_eq!(
+                dst_simd, dst_sc,
+                "opaque swizzle mismatch at pixels={pixels}"
+            );
 
             swizzle_rgba_to_bgra(&src, &mut dst_simd);
             swizzle_rgba_to_bgra_scalar(&src, &mut dst_sc);
-            assert_eq!(dst_simd, dst_sc, "alpha swizzle mismatch at pixels={pixels}");
+            assert_eq!(
+                dst_simd, dst_sc,
+                "alpha swizzle mismatch at pixels={pixels}"
+            );
         }
     }
 
@@ -1430,7 +1475,9 @@ mod tests {
     #[test]
     fn rgba_to_luma_matches_scalar() {
         for pixels in [0usize, 1, 7, 8, 15, 16, 31, 32, 129, 512] {
-            let rgba: Vec<u8> = (0..pixels * 4).map(|i| ((i * 97 + 11) & 0xff) as u8).collect();
+            let rgba: Vec<u8> = (0..pixels * 4)
+                .map(|i| ((i * 97 + 11) & 0xff) as u8)
+                .collect();
             let mut out_simd = vec![0u8; pixels];
             let mut out_sc = vec![0u8; pixels];
             rgba_to_luma_bt601(&rgba, &mut out_simd);
@@ -1494,7 +1541,10 @@ mod tests {
             if len > 0 {
                 for &pos in &[0usize, len / 2, len - 1] {
                     buf[pos] = 1;
-                    assert!(!is_all_zero_bytes(&buf), "missed nonzero at pos={pos}, len={len}");
+                    assert!(
+                        !is_all_zero_bytes(&buf),
+                        "missed nonzero at pos={pos}, len={len}"
+                    );
                     buf[pos] = 0;
                 }
             }
@@ -1503,7 +1553,9 @@ mod tests {
 
     #[test]
     fn f32_to_i16_pcm_matches_scalar() {
-        let samples = [-1.5f32, -1.0, -0.5, -0.001, 0.0, 0.25, 0.5, 0.999, 1.0, 1.8, -0.33];
+        let samples = [
+            -1.5f32, -1.0, -0.5, -0.001, 0.0, 0.25, 0.5, 0.999, 1.0, 1.8, -0.33,
+        ];
         let mut src = Vec::with_capacity(samples.len() * 4);
         for &s in &samples {
             src.extend_from_slice(&s.to_le_bytes());

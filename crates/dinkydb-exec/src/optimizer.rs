@@ -5,12 +5,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dinkydb_core::{normalize_decimal, Value};
+use dinkydb_math::HyperLogLog;
 use dinkydb_sql::{
     BinaryOp, ColumnRef, DataType, Expr, FunctionArg, IndexMethod, JoinType, Literal, NullsOrder,
     OrderByExpr, Query, SchemaCatalog, SelectItem, SelectStmt, SetExpr, SetOperator, SortOrder,
     TableFactor, TableSchema, TableWithJoins, UnaryOp,
 };
-use dinkydb_math::HyperLogLog;
 
 use crate::batch::{ColumnBinding, RowSchema, VECTOR_BATCH_SIZE};
 use crate::collation::supports_index_normalization;

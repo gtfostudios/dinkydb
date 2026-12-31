@@ -214,7 +214,8 @@ where
     //    so multi-GiB sorts never exhaust `RLIMIT_NOFILE`.
     const MAX_MERGE_FANIN: usize = 32;
     while runs.len() > MAX_MERGE_FANIN {
-        let mut next_runs: Vec<TempSpillFile> = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
+        let mut next_runs: Vec<TempSpillFile> =
+            Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
         let mut iter = runs.into_iter();
         loop {
             let mut chunk: Vec<TempSpillFile> = iter.by_ref().take(MAX_MERGE_FANIN).collect();
@@ -232,7 +233,8 @@ where
                 for tmp in &mut chunk {
                     readers.push(tmp.reader_from_start()?);
                 }
-                let mut heap: BinaryHeap<HeapItem<'_, F>> = BinaryHeap::with_capacity(readers.len());
+                let mut heap: BinaryHeap<HeapItem<'_, F>> =
+                    BinaryHeap::with_capacity(readers.len());
                 let mut seq = 0u64;
                 for (run_idx, reader) in readers.iter_mut().enumerate() {
                     if let Some((k, r)) = read_framed_entry(reader)? {

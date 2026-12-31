@@ -727,8 +727,8 @@ pub fn read_frame_into<R: Read>(
 
     // 4. Bomb-capped LZ4 decompression via dinkydb_codec::lz4 when FRAME_FLAG_LZ4 is set.
     if (flags & FRAME_FLAG_LZ4) != 0 {
-        let decompressed =
-            dinkydb_codec::lz4::decompress_block(buf, MAX_FRAME_BYTES).map_err(|err| match err {
+        let decompressed = dinkydb_codec::lz4::decompress_block(buf, MAX_FRAME_BYTES).map_err(
+            |err| match err {
                 dinkydb_codec::lz4::Lz4Error::TruncatedHeader => {
                     ServerError::MalformedPayload("truncated lz4 frame header")
                 }
@@ -738,7 +738,8 @@ pub fn read_frame_into<R: Read>(
                 dinkydb_codec::lz4::Lz4Error::DecodeFailed(_) => {
                     ServerError::MalformedPayload("lz4 decompression failed")
                 }
-            })?;
+            },
+        )?;
         *buf = decompressed;
     }
 

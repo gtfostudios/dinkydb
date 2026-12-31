@@ -383,7 +383,8 @@ impl GroupCommitWal {
                     && st.queue.len() == 1
                     && self.last_batch_len.load(Ordering::Relaxed) > 1
                 {
-                    let wait = std::time::Duration::from_micros(self.group_commit_window_us.min(250));
+                    let wait =
+                        std::time::Duration::from_micros(self.group_commit_window_us.min(250));
                     let (next_st, _) = self.cvar.wait_timeout(st, wait).unwrap();
                     st = next_st;
                     if st.completed_ticket >= my_ticket {

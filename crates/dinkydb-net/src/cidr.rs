@@ -251,16 +251,22 @@ impl CidrSet {
     /// Returns `true` if `candidate` overlaps any protected CIDR in this set.
     pub fn overlaps(&self, candidate: &IpCidr) -> bool {
         match *candidate {
-            IpCidr::V4 { .. } => self
-                .v4
-                .iter()
-                .zip(self.v4_prefix.iter())
-                .any(|(&(net, mask), &prefix)| IpCidr::V4 { net, mask, prefix }.overlaps(candidate)),
-            IpCidr::V6 { .. } => self
-                .v6
-                .iter()
-                .zip(self.v6_prefix.iter())
-                .any(|(&(net, mask), &prefix)| IpCidr::V6 { net, mask, prefix }.overlaps(candidate)),
+            IpCidr::V4 { .. } => {
+                self.v4
+                    .iter()
+                    .zip(self.v4_prefix.iter())
+                    .any(|(&(net, mask), &prefix)| {
+                        IpCidr::V4 { net, mask, prefix }.overlaps(candidate)
+                    })
+            }
+            IpCidr::V6 { .. } => {
+                self.v6
+                    .iter()
+                    .zip(self.v6_prefix.iter())
+                    .any(|(&(net, mask), &prefix)| {
+                        IpCidr::V6 { net, mask, prefix }.overlaps(candidate)
+                    })
+            }
         }
     }
 

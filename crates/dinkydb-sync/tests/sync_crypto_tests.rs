@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use dinkydb::{decode_row, encode_row, encode_u64_key, Database, DinkyConfig, NamedProfile, Value};
 use dinkydb_io::{IoError, StorageIo, WalIo};
+use dinkydb_math::SplitMix64;
 use dinkydb_sim::{FaultConfig, SimStorageIo, SimWalIo};
 use dinkydb_sync::{
     checkout_into_engine, commit_engine_table, decode_patch, encode_patch, rekey_database,
     BranchStore, ChunkStore, DiffOp, EncryptedStorageIo, EncryptedWalIo, ProllyTree, SyncError,
     AEAD_OVERHEAD, DEFAULT_FANOUT_BITS, EMPTY_ROOT,
 };
-use dinkydb_math::SplitMix64;
 
 struct SharedSimIo(Arc<SimStorageIo>);
 

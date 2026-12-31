@@ -10,8 +10,8 @@ use std::thread;
 use dinkydb::{
     encode_u64_key, Database, DinkyConfig, DurabilityMode, IsolationMode, NamedProfile, TxError,
 };
-use dinkydb_sim::{FaultConfig, SimStorageIo, SimWalIo};
 use dinkydb_math::SplitMix64;
+use dinkydb_sim::{FaultConfig, SimStorageIo, SimWalIo};
 
 fn open_sim_db(
     seed: u64,

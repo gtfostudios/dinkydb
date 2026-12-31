@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use dinkydb_core::Value;
+use dinkydb_math::SplitMix64;
 use dinkydb_search::{
     decode_vector_value, encode_vector_value, exact_cosine, exact_l2_sq, tokenize, Bm25Index,
     HybridIndex, RaBitQCodebook, ScoredDoc, SearchError, VamanaIndex, BLOCK_SIZE, DEFAULT_B,
     DEFAULT_K1,
 };
-use dinkydb_math::SplitMix64;
 
 fn rand_signed(rng: &mut SplitMix64) -> f32 {
     (rng.next_f64() as f32) * 2.0 - 1.0

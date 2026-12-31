@@ -121,8 +121,10 @@ mod x86_impl {
         // state0 = [a, b, e, f] (high->low: lane3=a, lane2=b, lane1=e, lane0=f)
         // state1 = [c, d, g, h] (high->low: lane3=c, lane2=d, lane1=g, lane0=h)
         let tmp = _mm_shuffle_epi32(_mm_loadu_si128(state.as_ptr().cast::<__m128i>()), 0xB1);
-        let mut state1 =
-            _mm_shuffle_epi32(_mm_loadu_si128(state.as_ptr().add(4).cast::<__m128i>()), 0x1B);
+        let mut state1 = _mm_shuffle_epi32(
+            _mm_loadu_si128(state.as_ptr().add(4).cast::<__m128i>()),
+            0x1B,
+        );
         let mut state0 = _mm_alignr_epi8(tmp, state1, 8);
         state1 = _mm_blend_epi16(state1, tmp, 0xF0);
 

@@ -536,8 +536,7 @@ impl ForBlockV2 {
         if tail_len > 0 {
             let tail_base = full_tiles * FL_TILE_LEN;
             for (i, slot) in tile.iter_mut().enumerate().take(tail_len) {
-                *slot =
-                    get_u64_fastlanes_v2(&self.packed, self.len, self.bit_width, tail_base + i);
+                *slot = get_u64_fastlanes_v2(&self.packed, self.len, self.bit_width, tail_base + i);
             }
             dinkydb_hw::filter_range_u64_indices(
                 &tile[..tail_len],

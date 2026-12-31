@@ -103,8 +103,7 @@ impl Database {
             config.page_size_bytes,
         )?);
         let wal_io: Arc<dyn WalIo> = Arc::new(PosixWalIo::open_read_only(&wal_path)?);
-        let engine =
-            StorageEngine::open_read_only_with_budget(io, wal_io, config, shared_budget)?;
+        let engine = StorageEngine::open_read_only_with_budget(io, wal_io, config, shared_budget)?;
         Ok(Self {
             engine,
             shared_catalog: OnceLock::new(),

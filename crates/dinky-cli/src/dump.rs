@@ -16,10 +16,10 @@ use dinkydb::{
     decode_row, format_decimal, format_unix_utc, Database, DinkyConfig, ExecResult, IsolationMode,
     NamedProfile, Value,
 };
-use dinkydb_server::DinkyClient;
 use dinkydb_codec::http::{
     HttpCompressionPreset, HttpDecodeLimits, HttpDecoder, HttpEncoder, HttpEncoding,
 };
+use dinkydb_server::DinkyClient;
 
 use crate::ops::{encode_hex, read_password_file, RemoteConnArgs};
 
@@ -186,8 +186,22 @@ pub fn run_dump(args: &[String]) -> ExitCode {
     let table_filter: HashSet<String> = only_tables.into_iter().collect();
 
     let res = match target {
-        Target::Local(ref p) => dump_local(p, schema_only, data_only, &table_filter, batch_size, &mut sql_buf),
-        Target::Remote(ref r) => dump_remote(r, schema_only, data_only, &table_filter, batch_size, &mut sql_buf),
+        Target::Local(ref p) => dump_local(
+            p,
+            schema_only,
+            data_only,
+            &table_filter,
+            batch_size,
+            &mut sql_buf,
+        ),
+        Target::Remote(ref r) => dump_remote(
+            r,
+            schema_only,
+            data_only,
+            &table_filter,
+            batch_size,
+            &mut sql_buf,
+        ),
     };
 
     let (tables_dumped, rows_dumped) = match res {
@@ -872,14 +886,24 @@ fn replay_sql_script(
         if sql.is_empty() {
             continue;
         }
-        let n = exec(sql).map_err(|e| format!("statement #{} failed: {e}\n  SQL: {}", executed + 1, truncate(sql, 120)))?;
+        let n = exec(sql).map_err(|e| {
+            format!(
+                "statement #{} failed: {e}\n  SQL: {}",
+                executed + 1,
+                truncate(sql, 120)
+            )
+        })?;
         executed += 1;
         total_rows += n;
     }
     let tail_trim = split.remainder.trim();
     if !tail_trim.is_empty() && !tail_trim.starts_with("--") {
-        let n = exec(tail_trim)
-            .map_err(|e| format!("trailing statement failed: {e}\n  SQL: {}", truncate(tail_trim, 120)))?;
+        let n = exec(tail_trim).map_err(|e| {
+            format!(
+                "trailing statement failed: {e}\n  SQL: {}",
+                truncate(tail_trim, 120)
+            )
+        })?;
         executed += 1;
         total_rows += n;
     }
@@ -1123,7 +1147,9 @@ fn compress_with_sqwsh(enc: HttpEncoding, raw: &[u8]) -> Result<Vec<u8>, String>
     let mut encoder =
         HttpEncoder::new(enc, HttpCompressionPreset::Balanced).map_err(|e| e.to_string())?;
     let mut out = BytesMut::with_capacity(raw.len() / 2 + 64);
-    encoder.push_chunk(raw, &mut out).map_err(|e| e.to_string())?;
+    encoder
+        .push_chunk(raw, &mut out)
+        .map_err(|e| e.to_string())?;
     encoder.finish(&mut out).map_err(|e| e.to_string())?;
     Ok(out.to_vec())
 }
@@ -1136,7 +1162,9 @@ fn decompress_with_sqwsh(enc: HttpEncoding, raw: &[u8]) -> Result<Vec<u8>, Strin
     };
     let mut decoder = HttpDecoder::new(enc, limits).map_err(|e| e.to_string())?;
     let mut out = BytesMut::with_capacity(raw.len().saturating_mul(3).max(4096));
-    decoder.push_chunk(raw, &mut out).map_err(|e| e.to_string())?;
+    decoder
+        .push_chunk(raw, &mut out)
+        .map_err(|e| e.to_string())?;
     decoder.finish(&mut out).map_err(|e| e.to_string())?;
     Ok(out.to_vec())
 }
@@ -1166,7 +1194,8 @@ mod tests {
         let dst = dir.join("dst.dinky");
 
         {
-            let db = Database::open(&src, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
+            let db =
+                Database::open(&src, DinkyConfig::for_profile(NamedProfile::HtapFast)).unwrap();
             let qe = db.query_engine();
             qe.execute_sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT, score DOUBLE);")
                 .unwrap();
@@ -1197,7 +1226,9 @@ mod tests {
             assert_eq!(loaded, 1);
         }
 
-        let restored = Database::open_read_only(&dst, DinkyConfig::for_profile(NamedProfile::EdgeFlash)).unwrap();
+        let restored =
+            Database::open_read_only(&dst, DinkyConfig::for_profile(NamedProfile::EdgeFlash))
+                .unwrap();
         let qe = restored.query_engine();
         match qe.execute_sql("SELECT COUNT(*) FROM users;").unwrap() {
             ExecResult::Rows { rows, .. } => assert_eq!(rows[0][0], Value::Int(3)),

@@ -15,10 +15,10 @@ pub use column::{BytesColumn, ColumnBlock, PaxColumn};
 pub use index::{BrinBlockBound, BrinIndex, ColdRangeIndex};
 pub use segment::{compact_table_to_pax, PaxTableSegment, RangeFilterResult};
 
+use dinkydb_codec::columnar::ColumnarError;
 use dinkydb_core::CoreError;
 use dinkydb_core::TxError;
 use dinkydb_io::IoError;
-use dinkydb_codec::columnar::ColumnarError;
 use thiserror::Error;
 
 /// Canonical number of rows per PAX columnar block (aligned with 1024-lane FastLanes tiles).

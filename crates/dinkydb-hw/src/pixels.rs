@@ -170,7 +170,9 @@ pub fn flatten_rgba_to_white_rgb(rgba: &[u8], dst_rgb: &mut [u8]) {
     {
         let _ = cpu_caps();
         // SAFETY: `neon` is baseline on `aarch64`; slice bounds match `pixels`.
-        unsafe { arm_impl::flatten_rgba_white_neon(&rgba[..pixels * 4], &mut dst_rgb[..pixels * 3]) };
+        unsafe {
+            arm_impl::flatten_rgba_white_neon(&rgba[..pixels * 4], &mut dst_rgb[..pixels * 3])
+        };
     }
     #[cfg(not(target_arch = "aarch64"))]
     flatten_rgba_to_white_rgb_scalar(&rgba[..pixels * 4], &mut dst_rgb[..pixels * 3]);
@@ -316,9 +318,12 @@ pub fn oklab_reinhard_rgb_inplace_scalar(
         let lg = s2l[px[1] as usize];
         let lb = s2l[px[2] as usize];
 
-        let l = fast_cbrt_f32(0.4122214708_f32 * lr + 0.5363325363_f32 * lg + 0.0514459929_f32 * lb);
-        let m = fast_cbrt_f32(0.2119034982_f32 * lr + 0.6806995451_f32 * lg + 0.1073969566_f32 * lb);
-        let s = fast_cbrt_f32(0.0883024619_f32 * lr + 0.2817188376_f32 * lg + 0.6299787005_f32 * lb);
+        let l =
+            fast_cbrt_f32(0.4122214708_f32 * lr + 0.5363325363_f32 * lg + 0.0514459929_f32 * lb);
+        let m =
+            fast_cbrt_f32(0.2119034982_f32 * lr + 0.6806995451_f32 * lg + 0.1073969566_f32 * lb);
+        let s =
+            fast_cbrt_f32(0.0883024619_f32 * lr + 0.2817188376_f32 * lg + 0.6299787005_f32 * lb);
 
         let ol = 0.2104542553_f32 * l + 0.7936177850_f32 * m - 0.0040720468_f32 * s;
         let oa = 1.9779984951_f32 * l - 2.4285922050_f32 * m + 0.4505937099_f32 * s;
@@ -340,9 +345,12 @@ pub fn oklab_reinhard_rgb_inplace_scalar(
         let mc = m_ * m_ * m_;
         let sc = s_ * s_ * s_;
 
-        let rr = (4.0767416621_f32 * lc - 3.3077115913_f32 * mc + 0.2309699292_f32 * sc).clamp(0.0, 1.0);
-        let rg = (-1.2684380046_f32 * lc + 2.6097574011_f32 * mc - 0.3413193965_f32 * sc).clamp(0.0, 1.0);
-        let rb = (-0.0041960863_f32 * lc - 0.7034186147_f32 * mc + 1.7076147010_f32 * sc).clamp(0.0, 1.0);
+        let rr =
+            (4.0767416621_f32 * lc - 3.3077115913_f32 * mc + 0.2309699292_f32 * sc).clamp(0.0, 1.0);
+        let rg = (-1.2684380046_f32 * lc + 2.6097574011_f32 * mc - 0.3413193965_f32 * sc)
+            .clamp(0.0, 1.0);
+        let rb = (-0.0041960863_f32 * lc - 0.7034186147_f32 * mc + 1.7076147010_f32 * sc)
+            .clamp(0.0, 1.0);
 
         px[0] = l2s[(rr * 4095.0) as usize];
         px[1] = l2s[(rg * 4095.0) as usize];
@@ -376,9 +384,7 @@ pub fn oklab_nearest_soa(
             };
         }
         // SAFETY: `sse2` is baseline on `x86_64`.
-        unsafe {
-            x86_impl::oklab_nearest_soa_sse2(l, a, b, &pal_l[..n], &pal_a[..n], &pal_b[..n])
-        }
+        unsafe { x86_impl::oklab_nearest_soa_sse2(l, a, b, &pal_l[..n], &pal_a[..n], &pal_b[..n]) }
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -1586,17 +1592,29 @@ mod arm_impl {
             };
 
             let l_lin = vfmaq_f32(
-                vfmaq_f32(vmulq_f32(vdupq_n_f32(0.0514459929), lb), vdupq_n_f32(0.5363325363), lg),
+                vfmaq_f32(
+                    vmulq_f32(vdupq_n_f32(0.0514459929), lb),
+                    vdupq_n_f32(0.5363325363),
+                    lg,
+                ),
                 vdupq_n_f32(0.4122214708),
                 lr,
             );
             let m_lin = vfmaq_f32(
-                vfmaq_f32(vmulq_f32(vdupq_n_f32(0.1073969566), lb), vdupq_n_f32(0.6806995451), lg),
+                vfmaq_f32(
+                    vmulq_f32(vdupq_n_f32(0.1073969566), lb),
+                    vdupq_n_f32(0.6806995451),
+                    lg,
+                ),
                 vdupq_n_f32(0.2119034982),
                 lr,
             );
             let s_lin = vfmaq_f32(
-                vfmaq_f32(vmulq_f32(vdupq_n_f32(0.6299787005), lb), vdupq_n_f32(0.2817188376), lg),
+                vfmaq_f32(
+                    vmulq_f32(vdupq_n_f32(0.6299787005), lb),
+                    vdupq_n_f32(0.2817188376),
+                    lg,
+                ),
                 vdupq_n_f32(0.0883024619),
                 lr,
             );
@@ -1611,32 +1629,62 @@ mod arm_impl {
             };
 
             let ol = vfmaq_f32(
-                vfmaq_f32(vmulq_f32(vdupq_n_f32(-0.0040720468), s), vdupq_n_f32(0.7936177850), m),
+                vfmaq_f32(
+                    vmulq_f32(vdupq_n_f32(-0.0040720468), s),
+                    vdupq_n_f32(0.7936177850),
+                    m,
+                ),
                 vdupq_n_f32(0.2104542553),
                 l,
             );
             let oa = vfmaq_f32(
-                vfmaq_f32(vmulq_f32(vdupq_n_f32(0.4505937099), s), vdupq_n_f32(-2.4285922050), m),
+                vfmaq_f32(
+                    vmulq_f32(vdupq_n_f32(0.4505937099), s),
+                    vdupq_n_f32(-2.4285922050),
+                    m,
+                ),
                 vdupq_n_f32(1.9779984951),
                 l,
             );
             let ob = vfmaq_f32(
-                vfmaq_f32(vmulq_f32(vdupq_n_f32(-0.8086757660), s), vdupq_n_f32(0.7827717662), m),
+                vfmaq_f32(
+                    vmulq_f32(vdupq_n_f32(-0.8086757660), s),
+                    vdupq_n_f32(0.7827717662),
+                    m,
+                ),
                 vdupq_n_f32(0.0259040371),
                 l,
             );
 
             let nl = vminq_f32(vmaxq_f32(vfmaq_f32(dlm, vsubq_f32(ol, slm), ls), zero), one);
-            let na = vminq_f32(vmaxq_f32(vfmaq_f32(dam, vsubq_f32(oa, sam), a_s), c_neg35), c_pos35);
-            let nb = vminq_f32(vmaxq_f32(vfmaq_f32(dbm, vsubq_f32(ob, sbm), bs), c_neg35), c_pos35);
+            let na = vminq_f32(
+                vmaxq_f32(vfmaq_f32(dam, vsubq_f32(oa, sam), a_s), c_neg35),
+                c_pos35,
+            );
+            let nb = vminq_f32(
+                vmaxq_f32(vfmaq_f32(dbm, vsubq_f32(ob, sbm), bs), c_neg35),
+                c_pos35,
+            );
 
             let fl = vfmaq_f32(vmulq_f32(nl, str_v), ol, inv_str);
             let fa = vfmaq_f32(vmulq_f32(na, str_v), oa, inv_str);
             let fb = vfmaq_f32(vmulq_f32(nb, str_v), ob, inv_str);
 
-            let l_ = vfmaq_f32(vfmaq_f32(fl, vdupq_n_f32(0.2158037573), fb), vdupq_n_f32(0.3963377774), fa);
-            let m_ = vfmaq_f32(vfmaq_f32(fl, vdupq_n_f32(-0.0638541728), fb), vdupq_n_f32(-0.1055613458), fa);
-            let s_ = vfmaq_f32(vfmaq_f32(fl, vdupq_n_f32(-1.2914855480), fb), vdupq_n_f32(-0.0894841775), fa);
+            let l_ = vfmaq_f32(
+                vfmaq_f32(fl, vdupq_n_f32(0.2158037573), fb),
+                vdupq_n_f32(0.3963377774),
+                fa,
+            );
+            let m_ = vfmaq_f32(
+                vfmaq_f32(fl, vdupq_n_f32(-0.0638541728), fb),
+                vdupq_n_f32(-0.1055613458),
+                fa,
+            );
+            let s_ = vfmaq_f32(
+                vfmaq_f32(fl, vdupq_n_f32(-1.2914855480), fb),
+                vdupq_n_f32(-0.0894841775),
+                fa,
+            );
 
             let lc = vmulq_f32(vmulq_f32(l_, l_), l_);
             let mc = vmulq_f32(vmulq_f32(m_, m_), m_);
@@ -1645,7 +1693,11 @@ mod arm_impl {
             let rr = vminq_f32(
                 vmaxq_f32(
                     vfmaq_f32(
-                        vfmaq_f32(vmulq_f32(vdupq_n_f32(0.2309699292), sc), vdupq_n_f32(-3.3077115913), mc),
+                        vfmaq_f32(
+                            vmulq_f32(vdupq_n_f32(0.2309699292), sc),
+                            vdupq_n_f32(-3.3077115913),
+                            mc,
+                        ),
                         vdupq_n_f32(4.0767416621),
                         lc,
                     ),
@@ -1656,7 +1708,11 @@ mod arm_impl {
             let rg = vminq_f32(
                 vmaxq_f32(
                     vfmaq_f32(
-                        vfmaq_f32(vmulq_f32(vdupq_n_f32(-0.3413193965), sc), vdupq_n_f32(2.6097574011), mc),
+                        vfmaq_f32(
+                            vmulq_f32(vdupq_n_f32(-0.3413193965), sc),
+                            vdupq_n_f32(2.6097574011),
+                            mc,
+                        ),
                         vdupq_n_f32(-1.2684380046),
                         lc,
                     ),
@@ -1667,7 +1723,11 @@ mod arm_impl {
             let rb = vminq_f32(
                 vmaxq_f32(
                     vfmaq_f32(
-                        vfmaq_f32(vmulq_f32(vdupq_n_f32(1.7076147010), sc), vdupq_n_f32(-0.7034186147), mc),
+                        vfmaq_f32(
+                            vmulq_f32(vdupq_n_f32(1.7076147010), sc),
+                            vdupq_n_f32(-0.7034186147),
+                            mc,
+                        ),
                         vdupq_n_f32(-0.0041960863),
                         lc,
                     ),
@@ -1842,19 +1902,30 @@ mod tests {
             let x = step as f32 / 1000.0;
             let approx = fast_cbrt_f32(x);
             let exact = x.cbrt();
-            assert!((approx - exact).abs() < 3e-6, "x={x} approx={approx} exact={exact}");
+            assert!(
+                (approx - exact).abs() < 3e-6,
+                "x={x} approx={approx} exact={exact}"
+            );
         }
 
         // Verify oklab_reinhard_rgb_inplace matches scalar within +/- 1 LSB
         let mut s2l = [0.0f32; 256];
         for (i, slot) in s2l.iter_mut().enumerate() {
             let s = i as f32 / 255.0;
-            *slot = if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
+            *slot = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
         }
         let mut l2s = [0u8; 4096];
         for (i, slot) in l2s.iter_mut().enumerate() {
             let x = i as f32 / 4095.0;
-            let s = if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+            let s = if x <= 0.003_130_8 {
+                x * 12.92
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            };
             *slot = (s * 255.0).round().clamp(0.0, 255.0) as u8;
         }
         let params = OklabReinhardParams {
@@ -1879,8 +1950,12 @@ mod tests {
 
         // Verify oklab_nearest_soa matches scalar
         let pal_l: Vec<f32> = (0..53).map(|i| (i as f32) / 53.0).collect();
-        let pal_a: Vec<f32> = (0..53).map(|i| ((i * 17 % 53) as f32 - 26.0) / 100.0).collect();
-        let pal_b: Vec<f32> = (0..53).map(|i| ((i * 31 % 53) as f32 - 26.0) / 100.0).collect();
+        let pal_a: Vec<f32> = (0..53)
+            .map(|i| ((i * 17 % 53) as f32 - 26.0) / 100.0)
+            .collect();
+        let pal_b: Vec<f32> = (0..53)
+            .map(|i| ((i * 31 % 53) as f32 - 26.0) / 100.0)
+            .collect();
         let (idx_simd, d_simd) = oklab_nearest_soa(0.42, -0.05, 0.09, &pal_l, &pal_a, &pal_b);
         let (idx_sc, d_sc) = oklab_nearest_soa_scalar(0.42, -0.05, 0.09, &pal_l, &pal_a, &pal_b);
         assert_eq!(idx_simd, idx_sc);

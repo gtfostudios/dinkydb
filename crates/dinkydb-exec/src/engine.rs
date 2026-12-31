@@ -16,6 +16,7 @@ use dinkydb_core::{
 };
 use dinkydb_io::{PosixFileIo, PosixWalIo, StorageIo, WalIo};
 use dinkydb_ivm::{AggSpec, GroupKey, LiveViewDef, LiveViewEngine, OrderedValue, RowFilter};
+use dinkydb_math::BinaryFuse8;
 use dinkydb_pax::{
     compact_table_to_pax, ColumnSchema as PaxColumnSchema, ColumnType, PaxTableSegment,
     PAX_BLOCK_ROWS,
@@ -34,7 +35,6 @@ use dinkydb_sql::{
     TableConstraint, TableFactor, TableSchema, TriggerEvent, TriggerTiming, UpdateStmt,
     WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec,
 };
-use dinkydb_math::BinaryFuse8;
 
 use crate::batch::{ColumnBinding, RowSchema, VectorBatch};
 use crate::collation::{
@@ -8540,13 +8540,13 @@ fn tx_scan_all(
         .active_tx
         .as_mut()
         .ok_or_else(|| ExecError::TxState("expected active transaction".into()))?;
-    let mut base: BTreeMap<Vec<u8>, Vec<u8>> =
-        if atx.created_tables.iter().any(|t| t == table_key) {
-            BTreeMap::new()
-        } else {
-            let tx = atx.tx.as_mut().unwrap();
-            tx.scan_all(table_key)?.into_iter().collect()
-        };
+    let mut base: BTreeMap<Vec<u8>, Vec<u8>> = if atx.created_tables.iter().any(|t| t == table_key)
+    {
+        BTreeMap::new()
+    } else {
+        let tx = atx.tx.as_mut().unwrap();
+        tx.scan_all(table_key)?.into_iter().collect()
+    };
     for ((t, k), v_opt) in &atx.overlay {
         if t == table_key {
             match v_opt {

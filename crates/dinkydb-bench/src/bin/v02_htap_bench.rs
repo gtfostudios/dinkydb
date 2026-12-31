@@ -11,8 +11,8 @@ use dinkydb::{
     Database, DinkyConfig, DurabilityMode, ExecResult, NamedProfile, PaxColumnSchema,
     PaxColumnType, PaxTableSegment, Value,
 };
-use dinkydb_server::convert_from_legacy_file;
 use dinkydb_math::SplitMix64;
+use dinkydb_server::convert_from_legacy_file;
 use rusqlite::{params, Connection};
 
 fn main() {

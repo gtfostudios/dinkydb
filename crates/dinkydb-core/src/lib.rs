@@ -36,6 +36,7 @@ pub use record::{
 };
 pub use wal::{GroupCommitWal, RecoveredBatch, WalOp, WalRecoveryReport, WalStats};
 
+pub use dinkydb_codec::columnar as codecs;
 /// Re-export central GTFO math, filter, sketch, learned-index, crypto, and columnar codec crates
 /// so downstream `dinkydb` layers never re-implement these primitives locally.
 pub use dinkydb_math::{
@@ -43,7 +44,6 @@ pub use dinkydb_math::{
     SplitMix64,
 };
 pub use dinkydb_sec::{blake3_bytes, blake3_page_checksum, merkle_leaf_hash, merkle_root};
-pub use dinkydb_codec::columnar as codecs;
 
 pub const DINKY_MAGIC: &[u8; 8] = b"DINKYDB\0";
 pub const FORMAT_VERSION: u16 = 1;
@@ -390,8 +390,7 @@ impl DinkyConfig {
             Ok(())
         }
 
-        let mut raw: RawToml =
-            toml::from_str(src).map_err(|e| CoreError::Config(e.to_string()))?;
+        let mut raw: RawToml = toml::from_str(src).map_err(|e| CoreError::Config(e.to_string()))?;
         let selected_profile = raw.profile.unwrap_or(NamedProfile::HtapFast);
         let mut cfg = Self::for_profile(selected_profile);
 

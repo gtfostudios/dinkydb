@@ -64,7 +64,11 @@ impl fmt::Display for SecretError {
                 path.display()
             ),
             Self::Io { path, message } => {
-                write!(f, "failed reading secret file {}: {message}", path.display())
+                write!(
+                    f,
+                    "failed reading secret file {}: {message}",
+                    path.display()
+                )
             }
         }
     }

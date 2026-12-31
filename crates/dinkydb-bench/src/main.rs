@@ -12,16 +12,16 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dinkydb_codec::columnar::alp::AlpBlock;
+use dinkydb_codec::columnar::fsst::DictFsstBlock;
+use dinkydb_codec::columnar::leco::LeCoBlock;
+use dinkydb_codec::columnar::AdaptiveIntBlock;
 use dinkydb_math::{
     BinaryFuse8, CountMinSketch, GrafiteFilter, HyperLogLog, Log2Histogram, MementoFilter,
     PgmIndex, RadixSpline, SplitMix64,
 };
 use dinkydb_sec::blake3_page_checksum;
 use rusqlite::{params, Connection};
-use dinkydb_codec::columnar::alp::AlpBlock;
-use dinkydb_codec::columnar::fsst::DictFsstBlock;
-use dinkydb_codec::columnar::leco::LeCoBlock;
-use dinkydb_codec::columnar::AdaptiveIntBlock;
 
 const ROWS: usize = 100_000;
 const UNIQUE_DOMAINS: usize = 2_000;
