@@ -8,7 +8,9 @@ Operator guides, command pages, and deployment notes for `dinkydb` v0.4.2. It st
 | :--- | :--- |
 | Build or install `dinkydb`, initialize a `.dinky` file, and run your first query | [[Getting Started\|Getting-Started]] |
 | Tune profiles, `dinkydb.toml`, and cgroup-aware `[auto_tune]` | [[Configuration and Auto-Tune\|Configuration-and-AutoTune]] |
-| Run offline maintenance, backups, diffs, and checks | [[dinky CLI\|dinky-CLI]] |
+| Run offline maintenance, schema inspection, recovery, diffs, and checks | [[dinky CLI\|dinky-CLI]] |
+| Use classic companion commands (`dinkydump`, `dinkyadmin`, `dinkyd`) | [[Companion Wrappers\|Companion-Wrappers]] |
+| Stream SQL dumps, restores, CSV/NDJSON exports, and online backups | [[Dump, Restore, and Export\|Dump-Restore-and-Export]] |
 | Query interactively or script SQL with `dinky-client` | [[dinky-client\|dinky-client]] |
 | Deploy the multi-database daemon under systemd | [[Running dinky serve\|Running-dinky-serve]] |
 | Encrypt databases at rest with XChaCha20-Poly1305 and TPM 2.0 | [[Encryption and KMS\|Encryption-and-KMS]] |

@@ -5,6 +5,8 @@
 
 ### Commands
 - [[dinky CLI|dinky-CLI]]
+- [[Companion Wrappers|Companion-Wrappers]]
+- [[Dump, Restore, and Export|Dump-Restore-and-Export]]
 - [[dinky-client|dinky-client]]
 
 ### Operations

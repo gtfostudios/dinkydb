@@ -35,14 +35,14 @@ IPAddressDeny=any
 IPAddressAllow=localhost
 ```
 
-Install the unit and check health:
+Install the unit, wait for readiness, and check health:
 
 ```sh
 sudo cp packaging/dinkydb.service /etc/systemd/system/dinkydb.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now dinkydb
-dinky admin -S /run/dinkydb/dinkydb.sock ping
-dinky admin -S /run/dinkydb/dinkydb.sock status
+dinky ready -S /run/dinkydb/dinkydb.sock --timeout 10 --ai
+dinkyadmin -S /run/dinkydb/dinkydb.sock status --ai
 ```
 
 ## How It Works
@@ -64,14 +64,21 @@ After binding sockets, `dinky serve` applies Landlock filesystem confinement and
 
 On Linux, `dinky serve` checks `MALLOC_ARENA_MAX` at startup. If unset (and `DINKY_NO_ARENA_TUNE` is unset), it re-execs in place with `MALLOC_ARENA_MAX` clamped to `2..=8` and `MALLOC_TRIM_THRESHOLD_=131072` so worker threads do not fragment glibc arenas into tens of MiB of unreturned RSS. Combined with `--auto-tune server` and `dynamic_stabilizer = true`, the daemon trims cache pressure against `MemoryHigh` and `MemoryMax`.
 
-Day-to-day operations:
+Day-to-day operations (via `dinky` or its [[Companion Wrappers|Companion-Wrappers]]):
 
 ```sh
-dinky top -h 127.0.0.1 -P 3466
-dinky admin -h 127.0.0.1 -P 3466 databases
-dinky admin -h 127.0.0.1 -P 3466 -D app checkpoint
-dinky backup /var/lib/dinkydb/app.dinky /backups/app.dinky
+dinkytop -h 127.0.0.1 -P 3466
+dinkyadmin -h 127.0.0.1 -P 3466 databases --ai
+dinkyadmin -h 127.0.0.1 -P 3466 create-db analytics --if-not-exists --ai
+dinkyadmin -h 127.0.0.1 -P 3466 clone-db app app_staging --ai
+dinkyadmin -h 127.0.0.1 -P 3466 queries --ai
+dinkyadmin -h 127.0.0.1 -P 3466 kill 14 --ai
+dinkyadmin -h 127.0.0.1 -P 3466 -D app checkpoint --ai
+dinkybackup -h 127.0.0.1 -P 3466 -D app /backups/app-live.dinky --ai
+dinkydump -h 127.0.0.1 -P 3466 --all-databases --compress zst -o /backups/sql/ --ai
 ```
+
+Use `dinky ready -h 127.0.0.1 -P 3466 --timeout 15 --quiet` in systemd `ExecStartPost`, container healthchecks, or CI pipelines to block until `dinky serve` accepts `DNKY` v2 connections.
 
 ## Common Pitfalls
 
@@ -84,6 +91,8 @@ Passing both `--password` and `--password-file` fails immediately at startup. Pr
 ## See Also
 
 - [[Configuration and Auto-Tune|Configuration-and-AutoTune]]
+- [[Companion Wrappers|Companion-Wrappers]]
+- [[Dump, Restore, and Export|Dump-Restore-and-Export]]
 - [[dinky CLI|dinky-CLI]]
 - [[Troubleshooting and Diagnostics|Troubleshooting-and-Diagnostics]]
 - [Server and Wire Protocol Reference](https://github.com/gtfostudios/dinkydb/blob/main/docs/reference/server-wire.md)

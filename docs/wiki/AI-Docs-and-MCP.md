@@ -40,7 +40,9 @@ The repository organizes reference docs in four synchronized layers:
 
 `dinky mcp` runs a pure-Rust `#![forbid(unsafe_code)]` read-only stdio JSON-RPC 2.0 MCP server exposing 8 tools: `docs_list_topics`, `docs_get_topic`, `docs_get_item`, `docs_search`, `config_validate`, `config_autotune_plan`, `sql_parse`, and `sql_explain` (in-memory only, blocking `ATTACH`, `DETACH`, and `VACUUM INTO`).
 
-For database inspection and queries, both `dinky` (`exec`, `inspect`, `check`, `analyze`, `wal`, `diff`, `top`, `bench`, `admin`, `kb`, `docs`) and `dinky-client` support `--ai` compact TSV output with `--top <N>`.
+Every operational, inspection, maintenance, and data-movement command in `dinky` (`init`, `inspect`, `check`, `vacuum`, `analyze`, `kms`, `wal`, `diff`, `top`, `bench`, `exec`, `explain`, `schema`, `recover`, `backup`, `dump`, `restore`, `export`, `config`, `ready`, `admin`, `kb`, `convert`, `docs`), all 11 [[Companion Wrappers|Companion-Wrappers]] (`dinkydump`, `dinkyrestore`, `dinkybackup`, `dinkyexport`, `dinkyadmin`, `dinkycheck`, `dinkytop`, `dinkybench`, `dinkydiff`, `dinkykb`, `dinkyd`), and `dinky-client` support `--ai` compact TSV output with `--top <N>`.
+
+On streaming commands (`dinkydump`, `dinkyexport`), pass `-o <path>` (or `--dry-run` on `dinkydump`) together with `--ai` so the command writes raw data to disk and emits only the compact `@dinky` summary receipt and BLAKE3 digest to stdout.
 
 ## Common Pitfalls
 

@@ -34,11 +34,16 @@ wal_max_mib = 64
 mode = "group_commit"
 ```
 
-Start the server with this file:
+Start the server with this file, or validate and generate a host-tuned config directly from the CLI:
 
 ```sh
+dinky config validate /etc/dinkydb/dinkydb.toml --ai
+dinky config autotune --mode server --data-dir /var/lib/dinkydb --write /etc/dinkydb/dinkydb.toml --ai
+dinky config show /var/lib/dinkydb/app.dinky --config /etc/dinkydb/dinkydb.toml --ai
 dinky serve --data-dir /var/lib/dinkydb --config /etc/dinkydb/dinkydb.toml
 ```
+
+Use `--ram-mib`, `--cpus`, `--dbs`, and `--storage <nvme|ssd|hdd|unknown>` with `dinky config autotune` to model target hardware before deploying to another machine.
 
 ## How It Works
 
