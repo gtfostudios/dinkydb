@@ -1,6 +1,6 @@
 # dinkydb Wiki
 
-Operator guides, command pages, and deployment notes for `dinkydb` v0.4.2. It stores relational, columnar PAX, JSONB, full-text BM25, vector, and spatial data in a single `.dinky` file with MVCC transactions, BLAKE3 page checksums, and an optional multi-database server (`dinky serve`).
+Operator guides, command pages, and deployment notes for `dinkydb` v0.4.3. It stores relational, columnar PAX, JSONB, full-text BM25, vector, and spatial data in a single `.dinky` file with MVCC transactions, BLAKE3 page checksums, and an optional multi-database server (`dinky serve`).
 
 ## Where to Start
 

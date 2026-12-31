@@ -5,7 +5,7 @@
 
 #define MyAppName "DinkyDB"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.2"
+  #define MyAppVersion "0.4.3"
 #endif
 #define MyAppPublisher "GTFO Studios"
 #define MyAppURL "https://github.com/gtfostudios/dinkydb"

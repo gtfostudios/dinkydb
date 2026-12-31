@@ -4,7 +4,7 @@
 
 A compact, memory-safe, **adaptive HTAP embedded database engine** written from scratch in Rust. It combines a single portable `.dinky` file format, multi-writer MVCC, zero-`mmap` direct I/O with always-on BLAKE3 page verification, declarative TOML plus file-header configuration, and deterministic simulation testing (DST) from commit 1.
 
-**Current status:** `v0.4.2` Multi-DB Bounded-Memory SQL Daemon (`< 96 MiB` RSS, `DNKY` v2 Port `3466`), Native PHP 8.5 Extension (`dinkydb.so`), Interactive `dinky-client` Shell, Hybrid Search, Shredded JSONB, Prolly Sync/AEAD/TPM2, `io_uring`, Multi-Modal SQL, C-ABI/FFI/JNI, Offline `dinky docs --ai`, and Read-Only Stdio `dinky mcp` | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+**Current status:** `v0.4.3` Multi-DB Bounded-Memory SQL Daemon (`< 96 MiB` RSS, `DNKY` v2 Port `3466`), Native PHP 8.5 Extension (`dinkydb.so`), Interactive `dinky-client` Shell, 13 Companion Wrappers (`dinkydump`, `dinkysync`, `dinkypax`, `dinkyadmin`, `dinkyd`, etc.), Hybrid Search, Shredded JSONB, Prolly Sync/Branching/AEAD/TPM2, `io_uring`, Multi-Modal SQL, C-ABI/FFI/JNI, Offline `dinky docs --ai`, and Read-Only Stdio `dinky mcp` | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 [Reference Docs](docs/reference/README.md) | [Wiki](docs/wiki/Home.md) | [AI Index](docs/ai/llms.txt) | [Benchmarks](BENCHMARKS.md) | [Compatibility](COMPATIBILITY.md) | [PHP 8.5 Extension](docs/php-extension.md) | [Testing](TESTING.md) | [Example Config](config/dinkydb.example.toml) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 

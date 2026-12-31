@@ -30,7 +30,7 @@ Check version through any wrapper:
 
 ```sh
 dinkydump --version
-# dinkydump (dinkydb 0.4.2)
+# dinkydump (dinkydb 0.4.3)
 ```
 
 ## Wrapper Reference
