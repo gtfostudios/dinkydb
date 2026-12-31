@@ -73,6 +73,8 @@ begin
     SaveStringToFile(BinDir + '\dinkydiff.cmd',    '@echo off' + #13#10 + '"%~dp0dinky.exe" diff %*' + #13#10, False);
     SaveStringToFile(BinDir + '\dinkykb.cmd',      '@echo off' + #13#10 + '"%~dp0dinky.exe" kb %*' + #13#10, False);
     SaveStringToFile(BinDir + '\dinkyd.cmd',       '@echo off' + #13#10 + '"%~dp0dinky.exe" serve %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkysync.cmd',    '@echo off' + #13#10 + '"%~dp0dinky.exe" sync %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkypax.cmd',     '@echo off' + #13#10 + '"%~dp0dinky.exe" pax %*' + #13#10, False);
   end;
 end;
 

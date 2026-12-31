@@ -100,10 +100,10 @@ if [[ "$MODE" == "full" || "$MODE" == "server" ]]; then
   echo "==> Installed: $BIN_DST/dinky"
 
   # Multi-call argv[0] companion wrapper symlinks sharing the single `dinky` binary
-  for wrapper in dinkydump dinkyrestore dinkybackup dinkyexport dinkyadmin dinkycheck dinkytop dinkybench dinkydiff dinkykb dinkyd; do
+  for wrapper in dinkydump dinkyrestore dinkybackup dinkyexport dinkyadmin dinkycheck dinkytop dinkybench dinkydiff dinkykb dinkyd dinkysync dinkypax; do
     ln -sf dinky "$BIN_DST/$wrapper"
   done
-  echo "==> Installed companion symlinks: dinkydump, dinkyrestore, dinkybackup, dinkyexport, dinkyadmin, dinkycheck, dinkytop, dinkybench, dinkydiff, dinkykb, dinkyd"
+  echo "==> Installed companion symlinks: dinkydump, dinkyrestore, dinkybackup, dinkyexport, dinkyadmin, dinkycheck, dinkytop, dinkybench, dinkydiff, dinkykb, dinkyd, dinkysync, dinkypax"
 
   if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
     if [[ "$(id -u)" -ne 0 ]]; then

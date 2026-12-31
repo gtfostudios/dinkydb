@@ -299,8 +299,18 @@ impl PaxTableSegment {
         }
     }
 
-    pub(crate) fn columns(&self) -> &[PaxColumn] {
+    pub fn columns(&self) -> &[PaxColumn] {
         &self.columns
+    }
+
+    /// Serializes this segment into its deterministic binary wire format (`PAXS`).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        encode_segment(self)
+    }
+
+    /// Decodes a [`PaxTableSegment`] from bytes produced by [`Self::to_bytes`], rebuilding cold indexes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PaxError> {
+        decode_segment(bytes)
     }
 
     pub fn brin_index(&self, col_idx: usize) -> Option<&BrinIndex> {

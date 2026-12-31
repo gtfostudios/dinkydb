@@ -109,6 +109,8 @@ if ($Mode -eq "Full") {
         "dinkydiff"    = "diff"
         "dinkykb"      = "kb"
         "dinkyd"       = "serve"
+        "dinkysync"    = "sync"
+        "dinkypax"     = "pax"
     }
     foreach ($kv in $wrappers.GetEnumerator()) {
         $shimPath = Join-Path $installBin "$($kv.Key).cmd"

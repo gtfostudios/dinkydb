@@ -99,6 +99,121 @@ impl ProllyNode {
             }
         }
     }
+
+    /// Serializes this content-addressed Prolly node into deterministic binary bytes (`PNOD1`).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PNOD1");
+        match self {
+            Self::Leaf { entries } => {
+                out.push(0);
+                out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+                for (k, v) in entries {
+                    out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                    out.extend_from_slice(k);
+                    out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                    out.extend_from_slice(v);
+                }
+            }
+            Self::Branch { level, children } => {
+                out.push(1);
+                out.push(*level);
+                out.extend_from_slice(&(children.len() as u32).to_le_bytes());
+                for c in children {
+                    out.extend_from_slice(&(c.min_key.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&c.min_key);
+                    out.extend_from_slice(&(c.max_key.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&c.max_key);
+                    out.extend_from_slice(&c.hash);
+                    out.extend_from_slice(&c.entry_count.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    /// Decodes a [`ProllyNode`] from bytes produced by [`Self::encode`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, SyncError> {
+        if bytes.len() < 6 || &bytes[0..5] != b"PNOD1" {
+            return Err(SyncError::CorruptChunk("invalid Prolly node header"));
+        }
+        let kind = bytes[5];
+        let mut pos = 6usize;
+        match kind {
+            0 => {
+                let count = read_u32_le(bytes, &mut pos)? as usize;
+                let mut entries = Vec::with_capacity(count.min(MAX_CHUNK_LEN));
+                for _ in 0..count {
+                    let k = read_lp_bytes(bytes, &mut pos)
+                        .map_err(|_| SyncError::CorruptChunk("truncated leaf key"))?;
+                    let v = read_lp_bytes(bytes, &mut pos)
+                        .map_err(|_| SyncError::CorruptChunk("truncated leaf value"))?;
+                    entries.push((k, v));
+                }
+                if pos != bytes.len() {
+                    return Err(SyncError::CorruptChunk("trailing bytes in leaf chunk"));
+                }
+                Ok(Self::Leaf { entries })
+            }
+            1 => {
+                let level = *bytes
+                    .get(pos)
+                    .ok_or(SyncError::CorruptChunk("missing branch level"))?;
+                pos += 1;
+                let count = read_u32_le(bytes, &mut pos)? as usize;
+                let mut children = Vec::with_capacity(count.min(MAX_CHUNK_LEN));
+                for _ in 0..count {
+                    let min_key = read_lp_bytes(bytes, &mut pos)
+                        .map_err(|_| SyncError::CorruptChunk("truncated branch min_key"))?;
+                    let max_key = read_lp_bytes(bytes, &mut pos)
+                        .map_err(|_| SyncError::CorruptChunk("truncated branch max_key"))?;
+                    let hash_end = pos
+                        .checked_add(32)
+                        .ok_or(SyncError::CorruptChunk("branch hash overflow"))?;
+                    let hash: [u8; 32] = bytes
+                        .get(pos..hash_end)
+                        .ok_or(SyncError::CorruptChunk("truncated branch child hash"))?
+                        .try_into()
+                        .map_err(|_| SyncError::CorruptChunk("invalid branch child hash"))?;
+                    pos = hash_end;
+                    let cnt_end = pos
+                        .checked_add(8)
+                        .ok_or(SyncError::CorruptChunk("entry_count overflow"))?;
+                    let cnt_bytes: [u8; 8] = bytes
+                        .get(pos..cnt_end)
+                        .ok_or(SyncError::CorruptChunk("truncated entry_count"))?
+                        .try_into()
+                        .map_err(|_| SyncError::CorruptChunk("invalid entry_count"))?;
+                    let entry_count = u64::from_le_bytes(cnt_bytes);
+                    pos = cnt_end;
+                    children.push(BranchEntry {
+                        min_key,
+                        max_key,
+                        hash,
+                        entry_count,
+                    });
+                }
+                if pos != bytes.len() {
+                    return Err(SyncError::CorruptChunk("trailing bytes in branch chunk"));
+                }
+                Ok(Self::Branch { level, children })
+            }
+            _ => Err(SyncError::CorruptChunk("unknown Prolly node kind")),
+        }
+    }
+}
+
+fn read_u32_le(buf: &[u8], pos: &mut usize) -> Result<u32, SyncError> {
+    let end = pos
+        .checked_add(4)
+        .ok_or(SyncError::CorruptChunk("length overflow"))?;
+    let slice: [u8; 4] = buf
+        .get(*pos..end)
+        .ok_or(SyncError::CorruptChunk("unexpected EOF reading u32"))?
+        .try_into()
+        .map_err(|_| SyncError::CorruptChunk("invalid u32 length"))?;
+    *pos = end;
+    Ok(u32::from_le_bytes(slice))
 }
 
 /// Content-addressed chunk store mapping BLAKE3 digests to immutable [`ProllyNode`]s.
@@ -162,6 +277,27 @@ impl ChunkStore {
             .keys()
             .filter(|h| other.nodes.contains_key(*h))
             .count()
+    }
+
+    /// Iterates over all stored `(blake3_hash, node)` entries.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8; 32], &ProllyNode)> {
+        self.nodes.iter()
+    }
+
+    /// Inserts `node` after verifying its canonical BLAKE3 digest equals `expected_hash`.
+    pub fn insert_verified(
+        &mut self,
+        expected_hash: [u8; 32],
+        node: ProllyNode,
+    ) -> Result<(), SyncError> {
+        let actual = node.compute_hash();
+        if !ct_eq_fixed(&actual, &expected_hash) {
+            return Err(SyncError::CorruptChunk(
+                "Prolly chunk BLAKE3 digest mismatch",
+            ));
+        }
+        self.nodes.insert(expected_hash, node);
+        Ok(())
     }
 }
 

@@ -52,6 +52,12 @@ contents:
   - src: "dinky"
     dst: "/usr/bin/dinkyd"
     type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkysync"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkypax"
+    type: symlink
   - src: "./packaging/dinkydb.service"
     dst: "/lib/systemd/system/dinkydb.service"
     file_info:

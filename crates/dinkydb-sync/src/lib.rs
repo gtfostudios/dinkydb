@@ -15,7 +15,7 @@ use thiserror::Error;
 
 pub use branch::{
     checkout_into_engine, commit_engine_table, restore_engine_table, snapshot_engine_table,
-    BranchStore, CommitNode, MergeConflict, MergeReport,
+    BranchStore, CommitNode, MergeConflict, MergeReport, BRANCH_CHUNKS_TABLE, BRANCH_META_TABLE,
 };
 pub use crypto_io::{
     derive_page_key, derive_wal_key, rekey_database, rekey_encrypted_file, rekey_encrypted_storage,

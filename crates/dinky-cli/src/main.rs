@@ -12,6 +12,8 @@ mod mcp;
 mod ops;
 mod wave_a;
 mod wave_b;
+mod wave_c;
+mod wave_c_adv;
 
 use std::env;
 use std::fs;
@@ -51,6 +53,8 @@ pub(crate) const WRAPPER_ALIASES: &[(&str, &str)] = &[
     ("dinkydiff", "diff"),
     ("dinkykb", "kb"),
     ("dinkyd", "serve"),
+    ("dinkysync", "sync"),
+    ("dinkypax", "pax"),
 ];
 
 /// Resolves multi-call `argv[0]` wrapper dispatch, returning `(invoked_wrapper, effective_args)`.
@@ -122,6 +126,15 @@ fn main() -> ExitCode {
         Some("ready") => wave_a::run_ready(&args[1..]),
         Some("schema") => wave_b::run_schema(&args[1..]),
         Some("recover") => wave_b::run_recover(&args[1..]),
+        Some("patch") => wave_c::run_patch(&args[1..]),
+        Some("sync") => wave_c::run_sync(&args[1..]),
+        Some("pax") => wave_c::run_pax(&args[1..]),
+        Some("branch") => wave_c::run_branch(&args[1..]),
+        Some("search") => wave_c_adv::run_search(&args[1..]),
+        Some("index") => wave_c_adv::run_index(&args[1..]),
+        Some("live") => wave_c_adv::run_live(&args[1..]),
+        Some("json") => wave_c_adv::run_json(&args[1..]),
+        Some("migrate") => wave_c_adv::run_migrate(&args[1..]),
         Some("convert") => run_convert(&args[1..]),
         Some("serve") => run_serve(&args[1..]),
         Some("serve-rpc") => run_serve_rpc(&args[1..]),
@@ -155,6 +168,15 @@ fn main() -> ExitCode {
             println!("  dinky backup (<src.dinky> <dst.dinky> | -h <HOST> -D <DB> <dst.dinky>) [--json | --ai]");
             println!("  dinky schema (<path.dinky> | -h <HOST> -D <DB>) [TABLE] [--ddl] [--json | --ai] [--top <N>]");
             println!("  dinky recover <damaged.dinky> <rescued.dinky> [--force] [--json | --ai]");
+            println!("  dinky patch <create|inspect|apply> ... [--json | --ai] [--top <N>]");
+            println!("  dinky sync <src.dinky> <dst.dinky> [--table <T>] [--no-catalog] [--dry-run] [--json | --ai] [--top <N>]");
+            println!("  dinky pax <compact|inspect> <path.dinky> [TABLE] [--out <seg.pax>] [--live] [--json | --ai] [--top <N>]");
+            println!("  dinky branch <list|commit|create|log|diff|checkout|merge> <path.dinky> ... [--json | --ai] [--top <N>]");
+            println!("  dinky search <path.dinky> <TABLE> [--bm25 <q>] [--vector \"[...]\"] [--column <col>] [--vec-column <col>] [--top-k <K>] [--rrf-k <F>] [--json | --ai] [--top <N>]");
+            println!("  dinky index <list|stats|rebuild> <path.dinky> [name_or_table] [--json | --ai] [--top <N>]");
+            println!("  dinky live <list|inspect|query> <path.dinky> [view_name] [--json | --ai] [--top <N>]");
+            println!("  dinky json <schema|stats> <path.dinky> <TABLE> <COL> [--min-presence <0..1>] [--max-paths <N>] [--json | --ai] [--top <N>]");
+            println!("  dinky migrate <status|up|verify> (<path.dinky> | -h <HOST> -D <DB>) --dir <migrations/> [--dry-run] [--json | --ai] [--top <N>]");
             println!("  dinky dump (<path.dinky> | -h <HOST> (-D <DB> | --all-databases)) [--schema-only|--data-only] [--table <T>] [--exclude-table <T>] [--where <EXPR>] [--drop-table] [--if-not-exists] [--dry-run] [-o <file.sql[.zst|.gz] | dir/>] [--json | --ai]");
             println!("  dinky restore (<path.dinky> | -h <HOST> -D <DB>) [--format sql|csv|tsv|ndjson] [--table <T>] [--json | --ai] <in_file | ->");
             println!("  dinky export (<path.dinky> | -h <HOST> -D <DB>) (<TABLE> | --query \"<SQL>\") [--format csv|tsv|ndjson|sql] [-o <file[.zst|.gz]>] [--json | --ai]");

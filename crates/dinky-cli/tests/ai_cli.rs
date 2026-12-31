@@ -763,3 +763,536 @@ fn top_and_admin_ai_work_against_live_server_without_hanging() {
     drop(srv);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave_c_patch_sync_pax_and_branch_e2e() {
+    let dir = temp_dir("wave-c-core");
+    let left_db = dir.join("left.dinky");
+    let right_db = dir.join("right.dinky");
+    let sync_dst = dir.join("synced.dinky");
+    let patch_file = dir.join("items.dkpatch");
+    let pax_file = dir.join("items.pax");
+
+    // 1. Seed left and right SQL databases with differing rows.
+    for (path, extra_sql) in [
+        (&left_db, "INSERT INTO items VALUES (1, 'alpha', 100), (2, 'beta', 200)"),
+        (
+            &right_db,
+            "INSERT INTO items VALUES (1, 'alpha', 100), (2, 'beta-updated', 250), (3, 'gamma', 300)",
+        ),
+    ] {
+        let db = Database::open(path, DinkyConfig::for_profile(NamedProfile::EdgeFlash)).unwrap();
+        let qe = db.query_engine();
+        qe.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT, score INT)")
+            .unwrap();
+        qe.execute_sql(extra_sql).unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    // 2. `dinky patch create`, `inspect`, `apply --dry-run`, `apply`.
+    let out = Command::new(dinky_bin())
+        .args([
+            "patch",
+            "create",
+            left_db.to_str().unwrap(),
+            right_db.to_str().unwrap(),
+            "--table",
+            "items",
+            "-o",
+            patch_file.to_str().unwrap(),
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pc_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        pc_out.starts_with("@dinky cmd=patch action=create table=items "),
+        "pc={pc_out}"
+    );
+    assert!(
+        pc_out.contains("ops=2 "),
+        "expected 1 update + 1 insert: {pc_out}"
+    );
+    assert!(patch_file.is_file());
+
+    let out = Command::new(dinky_bin())
+        .args(["patch", "inspect", patch_file.to_str().unwrap(), "--ai"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let pi_out = String::from_utf8(out.stdout).unwrap();
+    assert!(pi_out.contains("verified=true"), "pi={pi_out}");
+    assert!(pi_out.contains("#ops[2/2]"), "pi={pi_out}");
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "patch",
+            "apply",
+            left_db.to_str().unwrap(),
+            "--table",
+            "items",
+            patch_file.to_str().unwrap(),
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pa_out = String::from_utf8(out.stdout).unwrap();
+    assert!(pa_out.contains("rows=3 "), "pa={pa_out}");
+
+    // 3. `dinkysync` symlink multi-call wrapper syncing right_db -> sync_dst.
+    #[cfg(unix)]
+    {
+        let link = dir.join("dinkysync");
+        std::os::unix::fs::symlink(dinky_bin(), &link).unwrap();
+        let out = Command::new(&link)
+            .args([
+                right_db.to_str().unwrap(),
+                sync_dst.to_str().unwrap(),
+                "--ai",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let s_out = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            s_out.starts_with("@dinky cmd=sync dry_run=false "),
+            "s={s_out}"
+        );
+        assert!(s_out.contains("items\tsynced\t3\t0\t0"), "s={s_out}");
+    }
+
+    // 4. `dinkypax` symlink compact + inspect (both persisted and standalone `.pax`).
+    #[cfg(unix)]
+    {
+        let link = dir.join("dinkypax");
+        std::os::unix::fs::symlink(dinky_bin(), &link).unwrap();
+        let out = Command::new(&link)
+            .args([
+                "compact",
+                right_db.to_str().unwrap(),
+                "items",
+                "--out",
+                pax_file.to_str().unwrap(),
+                "--ai",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pc_out = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            pc_out.starts_with("@dinky cmd=pax action=compact tables=1 rows=3 "),
+            "pc={pc_out}"
+        );
+        assert!(pax_file.is_file());
+
+        let out = Command::new(&link)
+            .args(["inspect", pax_file.to_str().unwrap(), "--ai"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pi_out = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            pi_out.starts_with("@dinky cmd=pax action=inspect segments=1 cols=3 rows=3 "),
+            "pi={pi_out}"
+        );
+        assert!(pi_out.contains("AdaptiveInt"), "pi={pi_out}");
+        assert!(pi_out.contains("DICT-FSST"), "pi={pi_out}");
+    }
+
+    // 5. `dinky branch` full lifecycle: commit, create, disjoint merge, conflict detection, checkout.
+    let out = Command::new(dinky_bin())
+        .args([
+            "branch",
+            "commit",
+            right_db.to_str().unwrap(),
+            "main",
+            "-m",
+            "base snapshot",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("@dinky cmd=branch action=commit branch=main "));
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "branch",
+            "create",
+            right_db.to_str().unwrap(),
+            "feature",
+            "--from",
+            "main",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // Add row 4 and commit on `feature`.
+    {
+        let db =
+            Database::open(&right_db, DinkyConfig::for_profile(NamedProfile::EdgeFlash)).unwrap();
+        db.query_engine()
+            .execute_sql("INSERT INTO items VALUES (4, 'delta', 400)")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let out = Command::new(dinky_bin())
+        .args([
+            "branch",
+            "commit",
+            right_db.to_str().unwrap(),
+            "feature",
+            "--table",
+            "items",
+            "-m",
+            "add delta",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // Diff `main` vs `feature`.
+    let out = Command::new(dinky_bin())
+        .args([
+            "branch",
+            "diff",
+            right_db.to_str().unwrap(),
+            "main",
+            "feature",
+            "--table",
+            "items",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let bd_out = String::from_utf8(out.stdout).unwrap();
+    assert!(bd_out.contains("ops=1 ins=1 upd=0 del=0"), "bd={bd_out}");
+
+    // Checkout `main` back into live DB (row 4 disappears), add disjoint row 5 on `main`, merge `feature` cleanly!
+    let out = Command::new(dinky_bin())
+        .args([
+            "branch",
+            "checkout",
+            right_db.to_str().unwrap(),
+            "main",
+            "--table",
+            "items",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    {
+        let db =
+            Database::open(&right_db, DinkyConfig::for_profile(NamedProfile::EdgeFlash)).unwrap();
+        db.query_engine()
+            .execute_sql("INSERT INTO items VALUES (5, 'epsilon', 500)")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let out = Command::new(dinky_bin())
+        .args([
+            "branch",
+            "commit",
+            right_db.to_str().unwrap(),
+            "main",
+            "--table",
+            "items",
+            "-m",
+            "add epsilon",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "branch",
+            "merge",
+            right_db.to_str().unwrap(),
+            "feature",
+            "--into",
+            "main",
+            "--table",
+            "items",
+            "--checkout",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bm_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        bm_out.contains("ok=true") && bm_out.contains("ff=false") && bm_out.contains("ops=1"),
+        "bm={bm_out}"
+    );
+
+    let out = Command::new(dinky_bin())
+        .args(["branch", "log", right_db.to_str().unwrap(), "main", "--ai"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("commits=3"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave_c_search_index_live_json_and_migrate_e2e() {
+    let dir = temp_dir("wave-c-adv");
+    let db_path = dir.join("app.dinky");
+    let mig_dir = dir.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+
+    // 1. Write two SQL migrations and run `dinky migrate status`, `up`, `verify`, and drift test.
+    fs::write(
+        mig_dir.join("001_init.sql"),
+        "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, emb VECTOR(3), payload JSONB);\n\
+         CREATE INDEX idx_docs_body ON docs (body) USING bm25;\n\
+         CREATE INDEX idx_docs_emb ON docs (emb) USING vamana;\n\
+         CREATE TABLE events (id INT PRIMARY KEY, kind TEXT, amount INT);\n\
+         CREATE INDEX idx_events_kind ON events (kind);\n\
+         CREATE LIVE VIEW event_totals AS SELECT kind, COUNT(*) AS cnt, SUM(amount) AS total FROM events GROUP BY kind;\n",
+    )
+    .unwrap();
+    fs::write(
+        mig_dir.join("002_seed.sql"),
+        "INSERT INTO docs VALUES (1, 'rust embedded database engine', X'0000803f0000000000000000', '{\"env\":\"prod\",\"latency\":12,\"ok\":true}');\n\
+         INSERT INTO docs VALUES (2, 'python web framework guide', X'000000000000803f00000000', '{\"env\":\"dev\",\"latency\":45,\"ok\":false}');\n\
+         INSERT INTO docs VALUES (3, 'rust hybrid bm25 vector search', X'6666663fcdcccc3d00000000', '{\"env\":\"prod\",\"latency\":8,\"ok\":true}');\n\
+         INSERT INTO events VALUES (1, 'sale', 50), (2, 'sale', 75), (3, 'refund', 20);\n",
+    )
+    .unwrap();
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "migrate",
+            "up",
+            db_path.to_str().unwrap(),
+            "--dir",
+            mig_dir.to_str().unwrap(),
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "migrate up stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mu_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        mu_out.contains("applied_now=2 pending=0 drift=0"),
+        "mu={mu_out}"
+    );
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "migrate",
+            "verify",
+            db_path.to_str().unwrap(),
+            "--dir",
+            mig_dir.to_str().unwrap(),
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // 2. `dinky search` BM25, vector, and hybrid RRF.
+    let out = Command::new(dinky_bin())
+        .args([
+            "search",
+            db_path.to_str().unwrap(),
+            "docs",
+            "--bm25",
+            "rust hybrid",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sb_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        sb_out.starts_with("@dinky cmd=search table=docs mode=bm25 "),
+        "sb={sb_out}"
+    );
+    assert!(
+        sb_out.contains("1\t3\t"),
+        "doc 3 should rank #1 for 'rust hybrid': {sb_out}"
+    );
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "search",
+            db_path.to_str().unwrap(),
+            "docs",
+            "--bm25",
+            "rust database",
+            "--vector",
+            "[1.0, 0.0, 0.0]",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sh_out = String::from_utf8(out.stdout).unwrap();
+    assert!(sh_out.contains("mode=hybrid_rrf"), "sh={sh_out}");
+
+    // 3. `dinky index list`, `stats`, and `rebuild`.
+    let out = Command::new(dinky_bin())
+        .args(["index", "stats", db_path.to_str().unwrap(), "--ai"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ix_out = String::from_utf8(out.stdout).unwrap();
+    assert!(ix_out.contains("indexes=3"), "ix={ix_out}");
+    assert!(
+        ix_out.contains("BM25") && ix_out.contains("VAMANA") && ix_out.contains("BTREE"),
+        "ix={ix_out}"
+    );
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "index",
+            "rebuild",
+            db_path.to_str().unwrap(),
+            "idx_events_kind",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8(out.stdout).unwrap().contains("rebuilt=1"));
+
+    // 4. `dinky live list` & `inspect`.
+    let out = Command::new(dinky_bin())
+        .args(["live", "list", db_path.to_str().unwrap(), "--ai"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lv_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        lv_out.contains("views=1") && lv_out.contains("event_totals\t2\t"),
+        "lv={lv_out}"
+    );
+
+    let out = Command::new(dinky_bin())
+        .args([
+            "live",
+            "query",
+            db_path.to_str().unwrap(),
+            "event_totals",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let lq_out = String::from_utf8(out.stdout).unwrap();
+    assert!(lq_out.contains("sale\t2\t125"), "lq={lq_out}");
+
+    // 5. `dinky json schema` & `stats`.
+    let out = Command::new(dinky_bin())
+        .args([
+            "json",
+            "schema",
+            db_path.to_str().unwrap(),
+            "docs",
+            "payload",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let js_out = String::from_utf8(out.stdout).unwrap();
+    assert!(js_out.contains("promoted=3"), "js={js_out}");
+    assert!(
+        js_out.contains("env\tTEXT")
+            && js_out.contains("latency\tINT")
+            && js_out.contains("ok\tBOOL"),
+        "js={js_out}"
+    );
+
+    // 6. Verify checksum drift triggers non-zero exit in `dinky migrate verify`.
+    fs::write(mig_dir.join("001_init.sql"), "-- tampered migration\n").unwrap();
+    let out = Command::new(dinky_bin())
+        .args([
+            "migrate",
+            "verify",
+            db_path.to_str().unwrap(),
+            "--dir",
+            mig_dir.to_str().unwrap(),
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let mv_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        mv_out.contains("ok=false") && mv_out.contains("drift=1"),
+        "mv={mv_out}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
