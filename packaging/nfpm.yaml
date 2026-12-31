@@ -18,6 +18,40 @@ contents:
     dst: "/usr/bin/dinky-client"
     file_info:
       mode: 0755
+  # Multi-call argv[0] companion wrappers sharing the single `dinky` binary
+  - src: "dinky"
+    dst: "/usr/bin/dinkydump"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkyrestore"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkybackup"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkyexport"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkyadmin"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkycheck"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkytop"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkybench"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkydiff"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkykb"
+    type: symlink
+  - src: "dinky"
+    dst: "/usr/bin/dinkyd"
+    type: symlink
   - src: "./packaging/dinkydb.service"
     dst: "/lib/systemd/system/dinkydb.service"
     file_info:

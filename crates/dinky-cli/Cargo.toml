@@ -3,7 +3,7 @@ name = "dinky-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CLI for dinkydb (init, inspect, exec, backup, dump, restore, check, admin, kms, vacuum, wal, diff, top, bench, convert, serve, kb, docs, mcp)"
+description = "CLI for dinkydb (init, inspect, exec, explain, backup, dump, restore, export, config, ready, check, admin, kms, vacuum, wal, diff, top, bench, convert, serve, kb, docs, mcp, plus multi-call dinkydump/dinkyadmin/dinkyd wrappers)"
 
 [[bin]]
 name = "dinky"

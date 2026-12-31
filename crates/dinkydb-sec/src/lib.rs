@@ -68,7 +68,7 @@ pub use hash::{
 #[cfg(feature = "blake3")]
 pub use merkle::{
     blake3_bytes, blake3_derive_key, blake3_hex, blake3_keyed, blake3_page_checksum,
-    merkle_branch_hash, merkle_leaf_hash, merkle_root,
+    merkle_branch_hash, merkle_leaf_hash, merkle_root, Blake3Hasher,
 };
 #[cfg(feature = "path")]
 pub use path::{

@@ -47,7 +47,7 @@ Embedded databases should not force a painful choice between single-writer OLTP 
 | `dinkydb-ffi` | `#![deny(unsafe_code)]` *(isolated audited `unsafe` only on C-ABI/JNI boundary)* | Panic-safe C ABI (`libdinkydb_ffi.so`, `include/dinkydb.h`), PHP 8.2+ FFI (`bindings/php/DinkyDb.php`), Kotlin & optional Android JNI (`--features jni`) |
 | `dinky-shell` | `#![forbid(unsafe_code)]` | Shared VT100/ANSI interactive SQL REPL core, SIMD cell sanitization, syntax highlighting, Tab completion, and TOML v1.1 profiles |
 | `dinky-client` | `#![deny(unsafe_code)]` *(isolated audited `unsafe` only in `tty.rs`)* | Cross-platform interactive SQL terminal client (Linux, Windows, macOS, piped/CI batch mode) |
-| `dinky-cli` | `#![forbid(unsafe_code)]` | `dinky` suite CLI (`about`, `init`, `inspect`, `exec`, `admin`, `check`, `backup`, `dump`, `restore`, `vacuum`, `analyze`, `kms`, `wal`, `diff`, `top`, `bench`, `completions`, `kb`, `convert`, `serve`, `serve-rpc`, `docs`, `mcp`) |
+| `dinky-cli` | `#![forbid(unsafe_code)]` | `dinky` suite CLI (`about`, `init`, `inspect`, `exec`, `explain`, `export`, `config`, `ready`, `admin`, `check`, `backup`, `dump`, `restore`, `vacuum`, `analyze`, `kms`, `wal`, `diff`, `top`, `bench`, `completions`, `kb`, `convert`, `serve`, `serve-rpc`, `docs`, `mcp`) + multi-call `argv[0]` wrappers (`dinkydump`, `dinkyrestore`, `dinkybackup`, `dinkyexport`, `dinkyadmin`, `dinkycheck`, `dinkytop`, `dinkybench`, `dinkydiff`, `dinkykb`, `dinkyd`) |
 | `dinkydb-bench` | `#![forbid(unsafe_code)]` | Reproducible benchmark harnesses (`phase0-baseline`, `v01-head-to-head`, `v02-htap-bench`, `v03-suite-bench`, `ram-cpu-bench`, `server-fleet-bench`) |
 
 ## Documentation Stack & Built-in MCP
@@ -70,7 +70,7 @@ dinky mcp
 
 Both `dinky` and `dinky-client` support compact agent-readable output (`--ai` and `--top <N>`, default `25`, `0` for all) alongside default human formatting and `--json`. Output follows a strict 4-prefix wire grammar: `@<tool>` summary scalars with explicit units, schema-once `#section[shown/total]` TSV tables, single-line sanitized cells (`-` for empty or NULL, 60/40 middle truncation, zero ANSI), `> omitted=N next="..."` truncation receipts when clipped, and `!err <tool>:` single-line stderr errors.
 
-- **`dinky`**: Supported on `inspect`, `check`, `analyze`, `wal` (`inspect`, `checkpoint`), `diff`, `top` (implies `--once` so agents never hang on live TUI), `bench`, `admin` (`ping`, `status`, `databases`, `stats`, `checkpoint`, `vacuum`, `analyze`), `kb` (`index`, `search`, `tags`, `stale`, `status`, `refs`, `peek`), `exec`, and `docs` (`list`, `topic`, `item`, `search`). Passing `--ai` together with `--json` is rejected with `!err dinky:`.
+- **`dinky`**: Supported across all operational, inspection, maintenance, and data-movement commands (`init`, `inspect`, `check`, `vacuum`, `analyze`, `kms`, `wal`, `diff`, `top`, `bench`, `exec`, `explain`, `backup`, `dump`, `restore`, `export`, `config`, `ready`, `admin`, `kb`, `convert`, `docs`, and all companion wrappers such as `dinkydump`). Passing `--ai` together with `--json` is rejected with `!err dinky:`.
 - **`dinky-client`**: Supported via `--format ai` or the `--ai` alias with `--top <N>` for non-interactive `-e`, `-f`, and piped SQL or meta-command execution. Existing `box`, `ascii`, `expanded`, `csv`, `tsv`, `json`, and `ndjson` modes remain unchanged.
 
 ```bash

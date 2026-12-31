@@ -18,28 +18,33 @@ The CLI uses zero external argument parser crates (`clap`-free hand-rolled parsi
 | --- | --- | --- | --- | --- |
 | `--version` | `dinky --version \| -V` | Print version | None | `-V`, `--version` |
 | `about` | `dinky about \| --about` | Print version and tagline | None | `about` |
-| `init` | `dinky init <path.dinky> [--config <toml>]` | Create empty database | profile `htap-fast` | `--config` |
+| `init` | `dinky init <path.dinky> [--config <toml>] [--json \| --ai]` | Create empty database | profile `htap-fast` | `--config`, `--ai`, `--json` |
 | `inspect` | `dinky inspect <path.dinky> [--deep] [--json \| --ai] [--top <N>]` | Superblock, tables, pages | `--top 25` | `--deep`, `--ai`, `--json`, `--top` |
 | `check` | `dinky check <path.dinky> [--json \| --ai] [--quiet] [--top <N>]` | Integrity verification | alias `verify` | `--quiet`, `--ai`, `--json`, `--top` |
-| `vacuum` | `dinky vacuum <path.dinky> [--into <dst.dinky>] [--json]` | Compact and rewrite DB | in-place | `--into`, `--json` |
+| `vacuum` | `dinky vacuum <path.dinky> [--into <dst.dinky>] [--json \| --ai]` | Compact and rewrite DB | in-place | `--into`, `--ai`, `--json` |
 | `analyze` | `dinky analyze <path.dinky> [table] [--json \| --ai]` | Recompute table stats | all tables | `--ai`, `--json` |
-| `kms` | `dinky kms <tpm-status\|status\|init\|rekey> ... [--json]` | Envelope KMS and TPM2 | PCRs `0,2,7` | `--key-file`, `--tpm2`, `--pcr` |
+| `kms` | `dinky kms <tpm-status\|status\|init\|rekey> ... [--json \| --ai]` | Envelope KMS and TPM2 | PCRs `0,2,7` | `--key-file`, `--tpm2`, `--pcr`, `--ai` |
 | `wal` | `dinky wal <inspect\|checkpoint> <path.dinky> [--json \| --ai]` | WAL inspection/flush | None | `--ai`, `--json` |
 | `diff` | `dinky diff <left> <right> [--table <T>] [--json \| --ai] [--top <N>]` | Structural/row diff | `--top 25` | `--table`, `--ai`, `--json`, `--top` |
 | `top` | `dinky top [-h] [-P] [-S] [-p \| --password-file] [--interval-ms] [--once] [--json \| --ai] [--top <N>]` | Live server monitor | port `3466` | `--interval-ms`, `--once` |
 | `bench` | `dinky bench [--rows <N>] [--reads <N>] [--path <file>] [--json \| --ai]` | Local read/write benchmark | temp file | `--rows`, `--reads`, `--path` |
 | `completions` | `dinky completions <bash\|zsh\|fish\|powershell>` | Shell completion script | None | None |
 | `exec` | `dinky exec <path.dinky> "<SQL>" [--ai] [--top <N>]` | One-shot local SQL | `--top 25` | `--ai`, `--top` |
-| `backup` | `dinky backup <src.dinky> <dst.dinky>` | Atomic SI snapshot backup | compacted | None |
-| `dump` | `dinky dump (<file> \| -h -P -D \| -S -D) [--schema-only \| --data-only] [--table <T>] [--batch-size <N>] [-o <file>]` | Export SQL (optionally `.zst`) | stdout | `--schema-only`, `--data-only`, `-o` |
-| `restore` | `dinky restore (<file> \| -h -P -D \| -S -D) [--format sql\|csv\|tsv\|ndjson] [--table <T>] [--no-header] [--batch-size <N>] <in \| ->` | Import SQL/CSV/TSV/NDJSON | alias `load` | `--format`, `--no-header`, `--batch-size` |
+| `explain` | `dinky explain (<file> \| -h -D) "<SQL>" [--analyze] [--json \| --ai] [--top <N>]` | Physical query plan | `--top 25` | `--analyze`, `--ai`, `--json` |
+| `backup` | `dinky backup <src.dinky> <dst.dinky> [--json \| --ai]` | Atomic SI snapshot backup | compacted | `--ai`, `--json` |
+| `dump` | `dinky dump (<file> \| -h (-D \| --all-databases)) [--schema-only \| --data-only] [--table <T>] [--exclude-table <T>] [--where <E>] [--drop-table] [--if-not-exists] [--dry-run] [-o <out>] [--json \| --ai]` | Streaming SQL dump (`.zst`/`.gz`) | stdout | `--all-databases`, `--where`, `--dry-run`, `--ai` |
+| `restore` | `dinky restore (<file> \| -h -P -D \| -S -D) [--format sql\|csv\|tsv\|ndjson] [--table <T>] [--no-header] [--batch-size <N>] [--json \| --ai] <in \| ->` | Import SQL/CSV/TSV/NDJSON | alias `load` | `--format`, `--no-header`, `--batch-size`, `--ai` |
+| `export` | `dinky export (<file> \| -h -D) (<T> \| --query "<SQL>") [--format csv\|tsv\|ndjson\|sql] [-o <out>] [--json \| --ai]` | Streaming table/query export | CSV stdout | `--query`, `--format`, `-o`, `--ai` |
+| `config` | `dinky config <validate\|autotune\|show> ... [--json \| --ai]` | TOML validate, autotune, show | mode `server` | `--mode`, `--write`, `--ai`, `--json` |
+| `ready` | `dinky ready [-h] [-P] [-S] [-D] [--timeout <S>] [--interval-ms <MS>] [--quiet] [--json \| --ai]` | Readiness probe/wait loop | single probe | `--timeout`, `--interval-ms`, `--ai` |
 | `admin` | `dinky admin [-h] [-P] [-S] [-D] [-p \| --password-file] [--timeout <S>] [--json \| --ai] [--top <N>] <cmd>` | Remote daemon ops | `ping\|status\|databases\|stats\|checkpoint\|vacuum\|analyze` | `--timeout`, `--ai`, `--json` |
 | `serve` | `dinky serve --data-dir <DIR> [OPTIONS]` | Multi-DB daemon | TCP `3465` / RPC `3466` | `--no-legacy-wire`, `--auto-tune` |
 | `serve-rpc` | `dinky serve-rpc <path.dinky> --socket <path.sock>` | Standalone `0o600` KV RPC | Unix only | `--socket` |
 | `kb` | `dinky kb [--source <DIR>]... [--index <kb.dinky>] [--ai] [--top <N>] <cmd>` | Markdown BM25 KB engine | `index\|search\|tags\|peek\|get\|refs\|stale\|status` | `--source`, `--index`, `--ai` |
-| `convert` | `dinky convert <--from-sqlite \| --to-sqlite \| --from-wire> ...` | Opt-in legacy importers | feature-gated | `--profile`, `--verify`, `--batch-size` |
+| `convert` | `dinky convert <--from-sqlite \| --to-sqlite \| --from-wire> ... [--json \| --ai]` | Opt-in legacy importers | feature-gated | `--profile`, `--verify`, `--batch-size`, `--ai` |
 | `docs` | `dinky docs <list\|topic\|item\|search> [--kind <K>] [--ai \| --json] [--top <N>]` | Offline embedded reference | aliases `module`, `directive` | `--kind`, `--ai`, `--json`, `--top` |
 | `mcp` | `dinky mcp` | Read-only stdio JSON-RPC 2.0 | 8 read-only tools | stdio only |
+| `wrappers` | `dinkydump`, `dinkyrestore`, `dinkybackup`, `dinkyexport`, `dinkyadmin`, `dinkycheck`, `dinkytop`, `dinkybench`, `dinkydiff`, `dinkykb`, `dinkyd` | Multi-call `argv[0]` aliases | symlinks / `.cmd` shims | `argv[0]` |
 | `--ai` | 4-prefix wire grammar (`@`, `#`, `>`, `!err`) | Agent-readable TSV output | `--top 25`, cell cap `96` | `--ai`, `--top` |
 
 ## Concise Examples
@@ -140,15 +145,35 @@ dinky mcp
 
 ### `backup`
 
-`dinky backup <src.dinky> <dst.dinky>`. Streams tables one at a time from a consistent MVCC `Si` read-only snapshot into compacted B+Trees in a temporary file, checkpoints it, removes temporary WAL, and atomically renames to `<dst.dinky>`.
+`dinky backup <src.dinky> <dst.dinky> [--json | --ai]`. Streams tables one at a time from a consistent MVCC `Si` read-only snapshot into compacted B+Trees in a temporary file, checkpoints it, removes temporary WAL, and atomically renames to `<dst.dinky>`.
 
 ### `dump`
 
-`dinky dump (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW> | --password-file <PATH>] [--schema-only | --data-only] [--table <NAME>]... [--batch-size <N>] [-o <out.sql[.zst]>]`. Exports DDL and batched `INSERT` statements; `-o` files ending in `.zst` are compressed.
+`dinky dump (<path.dinky> | -h <HOST> [-P <PORT>] (-D <DB> | --all-databases) | -S <SOCK> (-D <DB> | --all-databases)) [-p <PW> | --password-file <PATH>] [--schema-only | --data-only] [--table <NAME>]... [--exclude-table <NAME>]... [--where <EXPR>] [--drop-table] [--if-not-exists] [--batch-size <N>] [--compress none|zst|gz] [--dry-run] [-o <out.sql[.zst|.gz] | dir/>] [--json | --ai] [--top <N>]` (wrapper: `dinkydump`). Streams DDL and batched `INSERT` statements with optional streaming `.zst`/`.gz` compression, atomic output rename, and BLAKE3 digest receipts (`--ai`/`--json` require `-o` or `--dry-run`). Single-table dumps preserve indexes and triggers belonging to the selected table.
 
 ### `restore`
 
-`dinky restore (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW> | --password-file <PATH>] [--format sql|csv|tsv|ndjson] [--table <NAME>] [--no-header] [--batch-size <N>] <in_file | ->` (alias: `load`). Imports SQL dumps or delimited/NDJSON data from a file or stdin.
+`dinky restore (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW> | --password-file <PATH>] [--format sql|csv|tsv|ndjson] [--table <NAME>] [--no-header] [--batch-size <N>] [--json | --ai] <in_file | ->` (aliases: `load`, `dinkyrestore`). Imports SQL dumps or delimited/NDJSON data from a file or stdin.
+
+### `export`
+
+`dinky export (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW> | --password-file <PATH>] (<TABLE> | --query "<SQL>") [--format csv|tsv|ndjson|sql] [--table <SQL_TABLE>] [--no-header] [--batch-size <N>] [--compress none|zst|gz] [-o <out[.zst|.gz]>] [--json | --ai]` (wrapper: `dinkyexport`). Streams table or query results to CSV, TSV, NDJSON, or SQL `INSERT` batches with optional streaming `.zst`/`.gz` compression (`--ai`/`--json` require `-o`).
+
+### `config`
+
+`dinky config <validate <dinkydb.toml> | autotune [--mode embedded|edge|server|dedicated] [--config <toml>] [--data-dir <DIR>] [--ram-mib <N>] [--cpus <N>] [--dbs <N>] [--storage nvme|ssd|hdd|unknown] [--write <out.toml>] | show <path.dinky> [--config <toml>]> [--json | --ai] [--top <N>]`. Validates TOML v1.1 configs with operational warnings, computes or writes host auto-tuning plans, or inspects merged superblock + host settings.
+
+### `explain`
+
+`dinky explain (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW> | --password-file <PATH>] "<SQL>" [--analyze] [--json | --ai] [--top <N>]`. Displays physical query plans and, with `--analyze`, runs the query to report actual rows, timing, and external-spill statistics.
+
+### `ready`
+
+`dinky ready [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [-p <PW> | --password-file <PATH>] [--timeout <SECS>] [--interval-ms <MS>] [--quiet] [--json | --ai]`. Probes `DNKY` v2 readiness once (`--timeout 0`) or polls until ready or timeout expires.
+
+### `wrappers`
+
+Multi-call `argv[0]` companion aliases sharing the single `dinky` binary via Unix symlinks or Windows `.cmd` shims: `dinkydump` (`dump`), `dinkyrestore` (`restore`), `dinkybackup` (`backup`), `dinkyexport` (`export`), `dinkyadmin` (`admin`), `dinkycheck` (`check`), `dinkytop` (`top`), `dinkybench` (`bench`), `dinkydiff` (`diff`), `dinkykb` (`kb`), and `dinkyd` (`serve`).
 
 ### `admin`
 

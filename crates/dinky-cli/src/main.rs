@@ -10,6 +10,7 @@ mod kb;
 mod maint;
 mod mcp;
 mod ops;
+mod wave_a;
 
 use std::env;
 use std::fs;
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(unix)]
 use std::sync::Arc;
+use std::time::Instant;
 
 use dinkydb::{Database, DinkyConfig, ExecResult, IsolationMode, NamedProfile};
 #[cfg(unix)]
@@ -34,46 +36,70 @@ use dinkydb_server::{
 
 const TAGLINE: &str = "That's what it does: it stores and it knows things.";
 
+/// Multi-call `argv[0]` wrapper aliases so familiar companion commands (`dinkydump`, `dinkyadmin`,
+/// `dinkyd`, etc.) share the single `dinky` binary via zero-overhead symlinks or Windows shims.
+pub(crate) const WRAPPER_ALIASES: &[(&str, &str)] = &[
+    ("dinkydump", "dump"),
+    ("dinkyrestore", "restore"),
+    ("dinkybackup", "backup"),
+    ("dinkyexport", "export"),
+    ("dinkyadmin", "admin"),
+    ("dinkycheck", "check"),
+    ("dinkytop", "top"),
+    ("dinkybench", "bench"),
+    ("dinkydiff", "diff"),
+    ("dinkykb", "kb"),
+    ("dinkyd", "serve"),
+];
+
+/// Resolves multi-call `argv[0]` wrapper dispatch, returning `(invoked_wrapper, effective_args)`.
+fn resolve_argv_dispatch(
+    argv0: Option<&str>,
+    rest: Vec<String>,
+) -> (Option<&'static str>, Vec<String>) {
+    let Some(raw) = argv0 else {
+        return (None, rest);
+    };
+    let stem = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    let stem = stem.strip_suffix(".exe").unwrap_or(&stem);
+    for &(alias, subcmd) in WRAPPER_ALIASES {
+        if stem == alias {
+            // Preserve `<wrapper> -V` / `--version` directly without forwarding to the subcommand.
+            if rest.len() == 1 && matches!(rest[0].as_str(), "-V" | "--version") {
+                return (Some(alias), rest);
+            }
+            let mut effective = Vec::with_capacity(rest.len() + 1);
+            effective.push(subcmd.to_string());
+            effective.extend(rest);
+            return (Some(alias), effective);
+        }
+    }
+    (None, rest)
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut raw_args = env::args();
+    let argv0 = raw_args.next();
+    let (wrapper_alias, args) = resolve_argv_dispatch(argv0.as_deref(), raw_args.collect());
+
     match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
-            println!("dinkydb {}", env!("CARGO_PKG_VERSION"));
+            if let Some(alias) = wrapper_alias {
+                println!("{alias} (dinkydb {})", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!("dinkydb {}", env!("CARGO_PKG_VERSION"));
+            }
             ExitCode::SUCCESS
         }
         Some("--about") | Some("about") => {
             println!("dinkydb {}\n{TAGLINE}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("init") => {
-            let Some(path) = args.get(1) else {
-                eprintln!("usage: dinky init <path.dinky> [--config <dinkydb.toml>]");
-                return ExitCode::FAILURE;
-            };
-            let cfg = match parse_optional_config(&args[2..]) {
-                Ok(c) => c,
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match Database::open(path, cfg) {
-                Ok(db) => {
-                    println!(
-                        "initialized {} (v{}, page_size={} B, isolation={:?})",
-                        path,
-                        db.superblock().format_version,
-                        db.superblock().page_size,
-                        db.superblock().isolation
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Some("init") => run_init(&args[1..]),
         Some("inspect") => maint::run_inspect(&args[1..]),
         Some("vacuum") => maint::run_vacuum(&args[1..]),
         Some("analyze") => maint::run_analyze(&args[1..]),
@@ -89,6 +115,10 @@ fn main() -> ExitCode {
         Some("dump") => dump::run_dump(&args[1..]),
         Some("restore") | Some("load") => dump::run_restore(&args[1..]),
         Some("backup") => run_backup(&args[1..]),
+        Some("export") => wave_a::run_export(&args[1..]),
+        Some("config") => wave_a::run_config(&args[1..]),
+        Some("explain") => wave_a::run_explain(&args[1..]),
+        Some("ready") => wave_a::run_ready(&args[1..]),
         Some("convert") => run_convert(&args[1..]),
         Some("serve") => run_serve(&args[1..]),
         Some("serve-rpc") => run_serve_rpc(&args[1..]),
@@ -100,12 +130,12 @@ fn main() -> ExitCode {
             println!("Commands:");
             println!("  dinky --version | -V");
             println!("  dinky about");
-            println!("  dinky init <path.dinky> [--config <dinkydb.toml>]");
+            println!("  dinky init <path.dinky> [--config <dinkydb.toml>] [--json | --ai]");
             println!("  dinky inspect <path.dinky> [--deep] [--json | --ai] [--top <N>]");
             println!("  dinky check <path.dinky> [--json | --ai] [--quiet] [--top <N>]");
-            println!("  dinky vacuum <path.dinky> [--into <dst.dinky>] [--json]");
+            println!("  dinky vacuum <path.dinky> [--into <dst.dinky>] [--json | --ai]");
             println!("  dinky analyze <path.dinky> [table] [--json | --ai]");
-            println!("  dinky kms <tpm-status|status|init|rekey> ...");
+            println!("  dinky kms <tpm-status|status|init|rekey> ... [--json | --ai]");
             println!("  dinky wal <inspect|checkpoint> <path.dinky> [--json | --ai]");
             println!(
                 "  dinky diff <left.dinky> <right.dinky> [--table <T>] [--json | --ai] [--top <N>]"
@@ -116,9 +146,15 @@ fn main() -> ExitCode {
             );
             println!("  dinky completions <bash|zsh|fish|powershell>");
             println!("  dinky exec <path.dinky> \"<SQL>\" [--ai] [--top <N>]");
-            println!("  dinky backup <src.dinky> <dst.dinky>");
-            println!("  dinky dump (<path.dinky> | -h <HOST> -D <DB>) [--schema-only|--data-only] [--table <T>] [-o <file.sql[.zst]>]");
-            println!("  dinky restore (<path.dinky> | -h <HOST> -D <DB>) [--format sql|csv|tsv|ndjson] [--table <T>] <in_file | ->");
+            println!(
+                "  dinky explain (<path.dinky> | -h <HOST> -D <DB>) \"<SQL>\" [--analyze] [--json | --ai] [--top <N>]"
+            );
+            println!("  dinky backup <src.dinky> <dst.dinky> [--json | --ai]");
+            println!("  dinky dump (<path.dinky> | -h <HOST> (-D <DB> | --all-databases)) [--schema-only|--data-only] [--table <T>] [--exclude-table <T>] [--where <EXPR>] [--drop-table] [--if-not-exists] [--dry-run] [-o <file.sql[.zst|.gz] | dir/>] [--json | --ai]");
+            println!("  dinky restore (<path.dinky> | -h <HOST> -D <DB>) [--format sql|csv|tsv|ndjson] [--table <T>] [--json | --ai] <in_file | ->");
+            println!("  dinky export (<path.dinky> | -h <HOST> -D <DB>) (<TABLE> | --query \"<SQL>\") [--format csv|tsv|ndjson|sql] [-o <file[.zst|.gz]>] [--json | --ai]");
+            println!("  dinky config <validate|autotune|show> ... [--json | --ai]");
+            println!("  dinky ready [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [--timeout <SECS>] [--json | --ai]");
             println!("  dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [--json | --ai] [--top <N>] <ping|status|databases|stats|checkpoint|vacuum|analyze>");
             println!(
                 "  dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]"
@@ -133,17 +169,128 @@ fn main() -> ExitCode {
             println!("  dinky mcp");
             #[cfg(feature = "legacy-file-import")]
             {
-                println!("  dinky convert --from-legacy-file <in.db> <out.dinky>");
-                println!("  dinky convert --to-legacy-file <in.dinky> <out.db>");
+                println!("  dinky convert --from-legacy-file <in.db> <out.dinky> [--json | --ai]");
+                println!("  dinky convert --to-legacy-file <in.dinky> <out.db> [--json | --ai]");
             }
             #[cfg(feature = "legacy-wire-import")]
             {
                 println!(
-                    "  dinky convert --from-wire <db_name> [--socket <PATH> | --host <HOST:PORT>] [--user <USER>] [--password <PW>] [--batch-size <N>] --to <out.dinky>"
+                    "  dinky convert --from-wire <db_name> [--socket <PATH> | --host <HOST:PORT>] [--user <USER>] [--password <PW>] [--batch-size <N>] --to <out.dinky> [--json | --ai]"
+                );
+            }
+            println!("\nWrapper aliases (multi-call argv[0] symlinks/shims):");
+            println!("  dinkydump, dinkyrestore, dinkybackup, dinkyexport, dinkyadmin,");
+            println!("  dinkycheck, dinkytop, dinkybench, dinkydiff, dinkykb, dinkyd");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_init(args: &[String]) -> ExitCode {
+    let usage = "usage: dinky init <path.dinky> [--config <dinkydb.toml>] [--json | --ai]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
+    let fail = |msg: &str, hint: Option<&str>| -> ExitCode {
+        if wants_ai {
+            ai::print_err(msg, hint);
+        } else if let Some(h) = hint {
+            eprintln!("error: {msg}\n{h}");
+        } else {
+            eprintln!("error: {msg}");
+        }
+        ExitCode::FAILURE
+    };
+
+    let mut path_arg: Option<String> = None;
+    let mut cfg_path: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut ai_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("--config requires a file path", None);
+                };
+                cfg_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                if let Err(msg) = ai::parse_top_arg(args.get(i + 1)) {
+                    return fail(&msg, None);
+                }
+                i += 2;
+            }
+            "-h" | "--help" => {
+                println!("{usage}");
+                return ExitCode::SUCCESS;
+            }
+            other if !other.starts_with('-') && path_arg.is_none() => {
+                path_arg = Some(other.to_string());
+                i += 1;
+            }
+            other => return fail(&format!("unexpected argument '{other}'"), Some(usage)),
+        }
+    }
+
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
+    let Some(path) = path_arg else {
+        return fail("missing <path.dinky>", Some(usage));
+    };
+    let cfg = match cfg_path {
+        Some(ref p) => match DinkyConfig::from_toml_file(p) {
+            Ok(c) => c,
+            Err(e) => return fail(&e.to_string(), None),
+        },
+        None => DinkyConfig::for_profile(NamedProfile::HtapFast),
+    };
+
+    let t0 = Instant::now();
+    match Database::open(&path, cfg) {
+        Ok(db) => {
+            let sb = db.superblock();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ai_out {
+                println!(
+                    "@dinky cmd=init ok=true file={} format_v={} page_b={} isolation={:?} ms={}",
+                    ai::sanitize_ai_path_scalar(&path, ai::DEFAULT_AI_PATH_CAP),
+                    sb.format_version,
+                    sb.page_size,
+                    sb.isolation,
+                    ai::format_f64_2(ms)
+                );
+            } else if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "file": path,
+                        "format_version": sb.format_version,
+                        "page_size": sb.page_size,
+                        "isolation": format!("{:?}", sb.isolation),
+                        "elapsed_ms": ms,
+                    })
+                );
+            } else {
+                println!(
+                    "initialized {} (v{}, page_size={} B, isolation={:?})",
+                    path, sb.format_version, sb.page_size, sb.isolation
                 );
             }
             ExitCode::SUCCESS
         }
+        Err(e) => fail(&e.to_string(), None),
     }
 }
 
@@ -297,31 +444,80 @@ fn run_exec(args: &[String]) -> ExitCode {
 }
 
 fn run_backup(args: &[String]) -> ExitCode {
-    let (Some(src_arg), Some(dst_arg)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: dinky backup <src.dinky> <dst.dinky>");
-        return ExitCode::FAILURE;
+    let usage = "usage: dinky backup <src.dinky> <dst.dinky> [--json | --ai]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
+    let fail = |msg: &str, hint: Option<&str>| -> ExitCode {
+        if wants_ai {
+            ai::print_err(msg, hint);
+        } else if let Some(h) = hint {
+            eprintln!("backup error: {msg}\n{h}");
+        } else {
+            eprintln!("backup error: {msg}");
+        }
+        ExitCode::FAILURE
     };
+
+    let mut positionals: Vec<String> = Vec::new();
+    let mut json_out = false;
+    let mut ai_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                if let Err(msg) = ai::parse_top_arg(args.get(i + 1)) {
+                    return fail(&msg, None);
+                }
+                i += 2;
+            }
+            "-h" | "--help" => {
+                println!("{usage}");
+                return ExitCode::SUCCESS;
+            }
+            other if !other.starts_with('-') => {
+                positionals.push(other.to_string());
+                i += 1;
+            }
+            other => return fail(&format!("unexpected argument '{other}'"), Some(usage)),
+        }
+    }
+
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
+    let (Some(src_arg), Some(dst_arg)) = (positionals.first(), positionals.get(1)) else {
+        return fail("missing <src.dinky> or <dst.dinky>", Some(usage));
+    };
+    let t0 = Instant::now();
     let src_path = Path::new(src_arg);
     let dst_path = Path::new(dst_arg);
     if !src_path.is_file() {
-        eprintln!(
-            "backup error: source file '{}' does not exist",
-            src_path.display()
+        return fail(
+            &format!("source file '{}' does not exist", src_path.display()),
+            None,
         );
-        return ExitCode::FAILURE;
     }
     if let (Ok(cs), Ok(cd)) = (fs::canonicalize(src_path), fs::canonicalize(dst_path)) {
         if cs == cd {
-            eprintln!("backup error: source and destination paths must be distinct");
-            return ExitCode::FAILURE;
+            return fail("source and destination paths must be distinct", None);
         }
     }
 
     if let Some(parent) = dst_path.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(e) = fs::create_dir_all(parent) {
-                eprintln!("backup error: failed to create destination directory: {e}");
-                return ExitCode::FAILURE;
+                return fail(
+                    &format!("failed to create destination directory: {e}"),
+                    None,
+                );
             }
         }
     }
@@ -335,13 +531,11 @@ fn run_backup(args: &[String]) -> ExitCode {
     let _ = fs::remove_file(&tmp_path);
     let _ = fs::remove_file(&tmp_wal_path);
 
+    let src_bytes = fs::metadata(src_path).map(|m| m.len()).unwrap_or(0);
     let src_cfg = DinkyConfig::for_profile(NamedProfile::EdgeFlash);
     let src_db = match Database::open_read_only(src_path, src_cfg) {
         Ok(d) => d,
-        Err(e) => {
-            eprintln!("backup error: failed to open source read-only: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return fail(&format!("failed to open source read-only: {e}"), None),
     };
 
     let mut dst_cfg = DinkyConfig::for_profile(NamedProfile::HtapFast);
@@ -352,8 +546,10 @@ fn run_backup(args: &[String]) -> ExitCode {
     let dst_db = match Database::open(&tmp_path, dst_cfg) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("backup error: failed to initialize temporary destination: {e}");
-            return ExitCode::FAILURE;
+            return fail(
+                &format!("failed to initialize temporary destination: {e}"),
+                None,
+            )
         }
     };
 
@@ -368,8 +564,7 @@ fn run_backup(args: &[String]) -> ExitCode {
             drop(dst_db);
             let _ = fs::remove_file(&tmp_path);
             let _ = fs::remove_file(&tmp_wal_path);
-            eprintln!("backup error: failed creating table '{tbl}': {e}");
-            return ExitCode::FAILURE;
+            return fail(&format!("failed creating table '{tbl}': {e}"), None);
         }
         let kvs = match tx.scan_range(tbl, &[], &hi) {
             Ok(rows) => rows,
@@ -378,8 +573,7 @@ fn run_backup(args: &[String]) -> ExitCode {
                 drop(dst_db);
                 let _ = fs::remove_file(&tmp_path);
                 let _ = fs::remove_file(&tmp_wal_path);
-                eprintln!("backup error: failed scanning table '{tbl}': {e}");
-                return ExitCode::FAILURE;
+                return fail(&format!("failed scanning table '{tbl}': {e}"), None);
             }
         };
         total_rows = total_rows.saturating_add(kvs.len() as u64);
@@ -389,8 +583,7 @@ fn run_backup(args: &[String]) -> ExitCode {
                 drop(dst_db);
                 let _ = fs::remove_file(&tmp_path);
                 let _ = fs::remove_file(&tmp_wal_path);
-                eprintln!("backup error: failed bulk-writing table '{tbl}': {e}");
-                return ExitCode::FAILURE;
+                return fail(&format!("failed bulk-writing table '{tbl}': {e}"), None);
             }
         }
     }
@@ -400,8 +593,7 @@ fn run_backup(args: &[String]) -> ExitCode {
         drop(dst_db);
         let _ = fs::remove_file(&tmp_path);
         let _ = fs::remove_file(&tmp_wal_path);
-        eprintln!("backup error: failed checkpointing destination: {e}");
-        return ExitCode::FAILURE;
+        return fail(&format!("failed checkpointing destination: {e}"), None);
     }
     drop(dst_db);
     let _ = fs::remove_file(&tmp_wal_path);
@@ -412,19 +604,46 @@ fn run_backup(args: &[String]) -> ExitCode {
 
     if let Err(e) = fs::rename(&tmp_path, dst_path) {
         let _ = fs::remove_file(&tmp_path);
-        eprintln!("backup error: atomic rename failed: {e}");
-        return ExitCode::FAILURE;
+        return fail(&format!("atomic rename failed: {e}"), None);
     }
 
     let bytes = fs::metadata(dst_path).map(|m| m.len()).unwrap_or(0);
-    println!(
-        "backed up {} -> {} (tables={}, entries={}, bytes={} B)",
-        src_path.display(),
-        dst_path.display(),
-        tables.len(),
-        total_rows,
-        bytes
-    );
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if ai_out {
+        println!(
+            "@dinky cmd=backup ok=true src={} dst={} tables={} entries={} src_kib={} dst_kib={} ms={}",
+            ai::sanitize_ai_path_scalar(&src_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+            ai::sanitize_ai_path_scalar(&dst_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+            tables.len(),
+            total_rows,
+            ai::format_kib_1(src_bytes),
+            ai::format_kib_1(bytes),
+            ai::format_f64_2(ms)
+        );
+    } else if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "source": src_path,
+                "destination": dst_path,
+                "tables": tables.len(),
+                "entries": total_rows,
+                "source_bytes": src_bytes,
+                "backup_bytes": bytes,
+                "elapsed_ms": ms,
+            })
+        );
+    } else {
+        println!(
+            "backed up {} -> {} (tables={}, entries={}, bytes={} B)",
+            src_path.display(),
+            dst_path.display(),
+            tables.len(),
+            total_rows,
+            bytes
+        );
+    }
     ExitCode::SUCCESS
 }
 
@@ -471,13 +690,21 @@ fn run_serve_rpc(_args: &[String]) -> ExitCode {
 }
 
 fn run_convert(args: &[String]) -> ExitCode {
+    let wants_ai = args.iter().any(|a| a == "--ai");
+    let wants_json = args.iter().any(|a| a == "--json");
+    if let Err(code) = ai::check_ai_json_conflict(wants_ai, wants_json) {
+        return code;
+    }
     match args.first().map(String::as_str) {
         #[cfg(feature = "legacy-file-import")]
         Some("--from-legacy-file") | Some("--from-sqlite") => {
             let (Some(src), Some(dst)) = (args.get(1), args.get(2)) else {
-                eprintln!(
-                    "usage: dinky convert --from-sqlite <in.db> <out.dinky> [--profile edge-flash|htap-fast] [--verify]"
-                );
+                let usage = "usage: dinky convert --from-sqlite <in.db> <out.dinky> [--profile edge-flash|htap-fast] [--verify] [--json | --ai]";
+                if wants_ai {
+                    ai::print_err("missing <in.db> or <out.dinky>", Some(usage));
+                } else {
+                    eprintln!("{usage}");
+                }
                 return ExitCode::FAILURE;
             };
             let mut profile = NamedProfile::HtapFast;
@@ -487,7 +714,11 @@ fn run_convert(args: &[String]) -> ExitCode {
                 match args[i].as_str() {
                     "--profile" => {
                         let Some(val) = args.get(i + 1) else {
-                            eprintln!("error: --profile requires edge-flash or htap-fast");
+                            if wants_ai {
+                                ai::print_err("--profile requires edge-flash or htap-fast", None);
+                            } else {
+                                eprintln!("error: --profile requires edge-flash or htap-fast");
+                            }
                             return ExitCode::FAILURE;
                         };
                         match val.to_ascii_lowercase().as_str() {
@@ -498,9 +729,13 @@ fn run_convert(args: &[String]) -> ExitCode {
                                 profile = NamedProfile::HtapFast;
                             }
                             other => {
-                                eprintln!(
-                                    "error: unknown --profile '{other}' (use edge-flash or htap-fast)"
-                                );
+                                if wants_ai {
+                                    ai::print_err(&format!("unknown --profile '{other}'"), None);
+                                } else {
+                                    eprintln!(
+                                        "error: unknown --profile '{other}' (use edge-flash or htap-fast)"
+                                    );
+                                }
                                 return ExitCode::FAILURE;
                             }
                         }
@@ -510,77 +745,164 @@ fn run_convert(args: &[String]) -> ExitCode {
                         verify = true;
                         i += 1;
                     }
+                    "--json" | "--ai" => {
+                        i += 1;
+                    }
                     other => {
-                        eprintln!("error: unknown convert option '{other}'");
+                        if wants_ai {
+                            ai::print_err(&format!("unknown convert option '{other}'"), None);
+                        } else {
+                            eprintln!("error: unknown convert option '{other}'");
+                        }
                         return ExitCode::FAILURE;
                     }
                 }
             }
+            let t0 = Instant::now();
             let cfg = DinkyConfig::for_profile(profile);
             match convert_from_legacy_file(Path::new(src), Path::new(dst), cfg.clone()) {
                 Ok(rep) => {
-                    if verify {
+                    let verified_rows = if verify {
                         match verify_converted_dinky(Path::new(dst), cfg, rep.total_rows) {
-                            Ok(verified_rows) => {
-                                println!(
-                                    "imported {} -> {} (tables={}, rows={}, verified_rows={}, source={} B, dinky={} B)",
-                                    src,
-                                    dst,
-                                    rep.tables,
-                                    rep.total_rows,
-                                    verified_rows,
-                                    rep.source_bytes,
-                                    rep.dinky_bytes
-                                );
-                                return ExitCode::SUCCESS;
-                            }
+                            Ok(vr) => Some(vr),
                             Err(e) => {
-                                eprintln!("convert verify error: {e}");
+                                if wants_ai {
+                                    ai::print_err(&format!("convert verify error: {e}"), None);
+                                } else {
+                                    eprintln!("convert verify error: {e}");
+                                }
                                 return ExitCode::FAILURE;
                             }
                         }
+                    } else {
+                        None
+                    };
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if wants_ai {
+                        println!(
+                            "@dinky cmd=convert mode=from-legacy-file ok=true src={} dst={} tables={} rows={} verified={} src_kib={} dst_kib={} ms={}",
+                            ai::sanitize_ai_path_scalar(src, ai::DEFAULT_AI_PATH_CAP),
+                            ai::sanitize_ai_path_scalar(dst, ai::DEFAULT_AI_PATH_CAP),
+                            rep.tables,
+                            rep.total_rows,
+                            verified_rows.is_some(),
+                            ai::format_kib_1(rep.source_bytes),
+                            ai::format_kib_1(rep.dinky_bytes),
+                            ai::format_f64_2(ms)
+                        );
+                    } else if wants_json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "mode": "from-legacy-file",
+                                "source": src,
+                                "destination": dst,
+                                "tables": rep.tables,
+                                "rows": rep.total_rows,
+                                "verified_rows": verified_rows,
+                                "source_bytes": rep.source_bytes,
+                                "dinky_bytes": rep.dinky_bytes,
+                                "elapsed_ms": ms,
+                            })
+                        );
+                    } else if let Some(vr) = verified_rows {
+                        println!(
+                            "imported {} -> {} (tables={}, rows={}, verified_rows={}, source={} B, dinky={} B)",
+                            src, dst, rep.tables, rep.total_rows, vr, rep.source_bytes, rep.dinky_bytes
+                        );
+                    } else {
+                        println!(
+                            "imported {} -> {} (tables={}, rows={}, source={} B, dinky={} B)",
+                            src, dst, rep.tables, rep.total_rows, rep.source_bytes, rep.dinky_bytes
+                        );
                     }
-                    println!(
-                        "imported {} -> {} (tables={}, rows={}, source={} B, dinky={} B)",
-                        src, dst, rep.tables, rep.total_rows, rep.source_bytes, rep.dinky_bytes
-                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("convert error: {e}");
+                    if wants_ai {
+                        ai::print_err(&format!("convert error: {e}"), None);
+                    } else {
+                        eprintln!("convert error: {e}");
+                    }
                     ExitCode::FAILURE
                 }
             }
         }
         #[cfg(feature = "legacy-file-import")]
-        Some("--to-legacy-file") | Some("--to-sqlite") => match (args.get(1), args.get(2)) {
-            (Some(src), Some(dst)) => {
-                let cfg = DinkyConfig::for_profile(NamedProfile::HtapFast);
-                match convert_to_legacy_file(Path::new(src), Path::new(dst), cfg) {
-                    Ok(rep) => {
-                        println!(
-                            "exported {} -> {} (tables={}, rows={}, dinky={} B, target={} B)",
-                            src, dst, rep.tables, rep.total_rows, rep.dinky_bytes, rep.source_bytes
-                        );
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("convert error: {e}");
-                        ExitCode::FAILURE
+        Some("--to-legacy-file") | Some("--to-sqlite") => {
+            match (args.get(1), args.get(2)) {
+                (Some(src), Some(dst)) => {
+                    let t0 = Instant::now();
+                    let cfg = DinkyConfig::for_profile(NamedProfile::HtapFast);
+                    match convert_to_legacy_file(Path::new(src), Path::new(dst), cfg) {
+                        Ok(rep) => {
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            if wants_ai {
+                                println!(
+                                "@dinky cmd=convert mode=to-legacy-file ok=true src={} dst={} tables={} rows={} src_kib={} dst_kib={} ms={}",
+                                ai::sanitize_ai_path_scalar(src, ai::DEFAULT_AI_PATH_CAP),
+                                ai::sanitize_ai_path_scalar(dst, ai::DEFAULT_AI_PATH_CAP),
+                                rep.tables,
+                                rep.total_rows,
+                                ai::format_kib_1(rep.dinky_bytes),
+                                ai::format_kib_1(rep.source_bytes),
+                                ai::format_f64_2(ms)
+                            );
+                            } else if wants_json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "mode": "to-legacy-file",
+                                        "source": src,
+                                        "destination": dst,
+                                        "tables": rep.tables,
+                                        "rows": rep.total_rows,
+                                        "dinky_bytes": rep.dinky_bytes,
+                                        "target_bytes": rep.source_bytes,
+                                        "elapsed_ms": ms,
+                                    })
+                                );
+                            } else {
+                                println!(
+                                "exported {} -> {} (tables={}, rows={}, dinky={} B, target={} B)",
+                                src, dst, rep.tables, rep.total_rows, rep.dinky_bytes, rep.source_bytes
+                            );
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            if wants_ai {
+                                ai::print_err(&format!("convert error: {e}"), None);
+                            } else {
+                                eprintln!("convert error: {e}");
+                            }
+                            ExitCode::FAILURE
+                        }
                     }
                 }
+                _ => {
+                    let usage =
+                        "usage: dinky convert --to-sqlite <in.dinky> <out.db> [--json | --ai]";
+                    if wants_ai {
+                        ai::print_err("missing <in.dinky> or <out.db>", Some(usage));
+                    } else {
+                        eprintln!("{usage}");
+                    }
+                    ExitCode::FAILURE
+                }
             }
-            _ => {
-                eprintln!("usage: dinky convert --to-sqlite <in.dinky> <out.db>");
-                ExitCode::FAILURE
-            }
-        },
+        }
         #[cfg(feature = "legacy-wire-import")]
         Some("--from-wire") => run_import_wire(&args[1..]),
         _ => {
-            eprintln!(
-                "convert error: legacy importers are optional compile-time features (--features legacy-file-import,legacy-wire-import)"
-            );
+            let msg = "convert error: legacy importers are optional compile-time features (--features legacy-file-import,legacy-wire-import)";
+            if wants_ai {
+                ai::print_err(msg, None);
+            } else {
+                eprintln!("{msg}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -630,6 +952,8 @@ fn run_import_wire(args: &[String]) -> ExitCode {
     let mut out_path: Option<PathBuf> = None;
     let mut batch_size: usize = DEFAULT_WIRE_IMPORT_BATCH_SIZE;
     let mut db_config = DinkyConfig::for_profile(NamedProfile::HtapFast);
+    let mut json_out = false;
+    let mut ai_out = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -708,6 +1032,14 @@ fn run_import_wire(args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
             other => {
                 eprintln!("error: unknown convert --from-wire option '{other}'");
                 return ExitCode::FAILURE;
@@ -715,12 +1047,24 @@ fn run_import_wire(args: &[String]) -> ExitCode {
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let Some(out_path) = out_path else {
-        eprintln!("error: --to <out.dinky> is required");
+        if ai_out {
+            ai::print_err("--to <out.dinky> is required", None);
+        } else {
+            eprintln!("error: --to <out.dinky> is required");
+        }
         return ExitCode::FAILURE;
     };
     if socket.is_none() && tcp_addr.is_none() {
-        eprintln!("error: --from-wire requires either --socket <PATH> or --host <HOST:PORT>");
+        if ai_out {
+            ai::print_err("--from-wire requires --socket or --host", None);
+        } else {
+            eprintln!("error: --from-wire requires either --socket <PATH> or --host <HOST:PORT>");
+        }
         return ExitCode::FAILURE;
     }
 
@@ -737,23 +1081,56 @@ fn run_import_wire(args: &[String]) -> ExitCode {
         Ok(rep) => {
             let secs = (rep.elapsed_ms as f64 / 1000.0).max(0.001);
             let rows_per_sec = (rep.total_rows as f64 / secs) as u64;
-            println!(
-                "imported wire:{} -> {} (tables={}, rows={}, dinky={} B, elapsed={} ms, rate={} rows/s)",
-                rep.database,
-                out_path.display(),
-                rep.tables,
-                rep.total_rows,
-                rep.dinky_bytes,
-                rep.elapsed_ms,
-                rows_per_sec
-            );
-            for (tbl, cnt) in &rep.table_counts {
-                println!("  table {tbl}: {cnt} rows");
+            if ai_out {
+                println!(
+                    "@dinky cmd=convert mode=from-wire ok=true db={} dst={} tables={} rows={} dst_kib={} rows_per_sec={} ms={}",
+                    ai::sanitize_ai_scalar(&rep.database, 64),
+                    ai::sanitize_ai_path_scalar(&out_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                    rep.tables,
+                    rep.total_rows,
+                    ai::format_kib_1(rep.dinky_bytes),
+                    rows_per_sec,
+                    ai::format_f64_2(rep.elapsed_ms as f64)
+                );
+            } else if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "mode": "from-wire",
+                        "database": rep.database,
+                        "destination": out_path,
+                        "tables": rep.tables,
+                        "rows": rep.total_rows,
+                        "dinky_bytes": rep.dinky_bytes,
+                        "elapsed_ms": rep.elapsed_ms,
+                        "rows_per_sec": rows_per_sec,
+                        "table_counts": rep.table_counts,
+                    })
+                );
+            } else {
+                println!(
+                    "imported wire:{} -> {} (tables={}, rows={}, dinky={} B, elapsed={} ms, rate={} rows/s)",
+                    rep.database,
+                    out_path.display(),
+                    rep.tables,
+                    rep.total_rows,
+                    rep.dinky_bytes,
+                    rep.elapsed_ms,
+                    rows_per_sec
+                );
+                for (tbl, cnt) in &rep.table_counts {
+                    println!("  table {tbl}: {cnt} rows");
+                }
             }
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("convert error: {e}");
+            if ai_out {
+                ai::print_err(&format!("convert error: {e}"), None);
+            } else {
+                eprintln!("convert error: {e}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -771,6 +1148,10 @@ fn ensure_linux_malloc_arena_tuning() {
                 .map(|n| n.get().clamp(2, 8))
                 .unwrap_or(4);
             let mut cmd = std::process::Command::new(exe);
+            // Preserve original argv[0] so multi-call symlinks like `dinkyd` dispatch back to `serve`.
+            if let Some(arg0) = env::args_os().next() {
+                cmd.arg0(arg0);
+            }
             cmd.args(env::args_os().skip(1))
                 .env("MALLOC_ARENA_MAX", arenas.to_string())
                 .env("DINKY_NO_ARENA_TUNE", "1");
@@ -1136,14 +1517,67 @@ fn run_serve(args: &[String]) -> ExitCode {
     }
 }
 
-fn parse_optional_config(rest: &[String]) -> Result<DinkyConfig, String> {
-    if rest.first().map(String::as_str) == Some("--config") {
-        let path = rest
-            .get(1)
-            .map(PathBuf::from)
-            .ok_or_else(|| "--config requires a file path".to_string())?;
-        DinkyConfig::from_toml_file(&path).map_err(|e| e.to_string())
-    } else {
-        Ok(DinkyConfig::for_profile(NamedProfile::HtapFast))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_call_wrapper_dispatch_maps_aliases_and_preserves_version() {
+        let (alias, args) = resolve_argv_dispatch(
+            Some("/usr/bin/dinkydump"),
+            vec!["app.dinky".to_string(), "--ai".to_string()],
+        );
+        assert_eq!(alias, Some("dinkydump"));
+        assert_eq!(args, vec!["dump", "app.dinky", "--ai"]);
+
+        let (alias_win, args_win) = resolve_argv_dispatch(
+            Some(r"C:\Program Files\DinkyDB\bin\dinkyadmin.EXE"),
+            vec!["status".to_string()],
+        );
+        assert_eq!(alias_win, Some("dinkyadmin"));
+        assert_eq!(args_win, vec!["admin", "status"]);
+
+        let (alias_ver, args_ver) =
+            resolve_argv_dispatch(Some("dinkyd"), vec!["--version".to_string()]);
+        assert_eq!(alias_ver, Some("dinkyd"));
+        assert_eq!(args_ver, vec!["--version"]);
+
+        let (plain, plain_args) =
+            resolve_argv_dispatch(Some("/usr/local/bin/dinky"), vec!["about".to_string()]);
+        assert_eq!(plain, None);
+        assert_eq!(plain_args, vec!["about"]);
+    }
+
+    #[test]
+    fn init_and_backup_support_ai_and_json() {
+        let dir = std::env::temp_dir().join(format!("dinky-main-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.dinky");
+        let dst = dir.join("dst.dinky");
+
+        assert_eq!(
+            run_init(&[src.display().to_string(), "--ai".to_string()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_backup(&[
+                src.display().to_string(),
+                dst.display().to_string(),
+                "--ai".to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(dst.is_file());
+        // Mutual exclusion check
+        assert_eq!(
+            run_init(&[
+                src.display().to_string(),
+                "--ai".to_string(),
+                "--json".to_string(),
+            ]),
+            ExitCode::FAILURE
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

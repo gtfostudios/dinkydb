@@ -8,6 +8,42 @@ const MERKLE_BRANCH_DOMAIN: &[u8] = b"gtfo-sec:merkle:branch:v1\0";
 /// Domain separator for storage page integrity tags binding `(page_id, epoch, payload)`.
 const PAGE_TAG_DOMAIN: &[u8] = b"gtfo-sec:page-tag:v1\0";
 
+/// Incremental streaming BLAKE3 hasher for large files and dump streams.
+pub struct Blake3Hasher(blake3::Hasher);
+
+impl Blake3Hasher {
+    /// Creates a new streaming BLAKE3 hasher.
+    #[inline]
+    pub fn new() -> Self {
+        Self(blake3::Hasher::new())
+    }
+
+    /// Absorbs a byte slice into the streaming digest.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    /// Finalizes and returns the 32-byte digest without consuming the hasher.
+    #[inline]
+    pub fn finalize_bytes(&self) -> [u8; 32] {
+        *self.0.finalize().as_bytes()
+    }
+
+    /// Finalizes and returns the lowercase 64-char hex digest.
+    #[inline]
+    pub fn finalize_hex(&self) -> String {
+        self.0.finalize().to_hex().to_string()
+    }
+}
+
+impl Default for Blake3Hasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Computes a 32-byte BLAKE3 digest.
 #[inline]
 pub fn blake3_bytes(data: &[u8]) -> [u8; 32] {

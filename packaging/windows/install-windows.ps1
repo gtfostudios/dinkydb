@@ -95,6 +95,27 @@ if ($Mode -eq "Full") {
     $dinkyDst = Join-Path $installBin "dinky.exe"
     Copy-Item -Force $dinkySrc $dinkyDst
     Write-Host "Installed: $dinkyDst" -ForegroundColor Green
+
+    # Companion .cmd shims forwarding to dinky.exe (no Windows symlink privilege required)
+    $wrappers = @{
+        "dinkydump"    = "dump"
+        "dinkyrestore" = "restore"
+        "dinkybackup"  = "backup"
+        "dinkyexport"  = "export"
+        "dinkyadmin"   = "admin"
+        "dinkycheck"   = "check"
+        "dinkytop"     = "top"
+        "dinkybench"   = "bench"
+        "dinkydiff"    = "diff"
+        "dinkykb"      = "kb"
+        "dinkyd"       = "serve"
+    }
+    foreach ($kv in $wrappers.GetEnumerator()) {
+        $shimPath = Join-Path $installBin "$($kv.Key).cmd"
+        $shimBody = "@echo off`r`n`"%~dp0dinky.exe`" $($kv.Value) %*`r`n"
+        Set-Content -Path $shimPath -Value $shimBody -Encoding Ascii -NoNewline
+    }
+    Write-Host "Installed companion shims: $($wrappers.Keys -join ', ')" -ForegroundColor Green
 }
 
 # Seed default TOML v1.1 client config if absent

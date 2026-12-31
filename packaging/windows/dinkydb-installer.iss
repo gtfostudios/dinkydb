@@ -55,6 +55,27 @@ Name: "{group}\DinkyDB SQL Console"; Filename: "{app}\bin\dinky-client.exe"; Com
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  BinDir: String;
+begin
+  if (CurStep = ssPostInstall) and WizardIsComponentSelected('server') then
+  begin
+    BinDir := ExpandConstant('{app}\bin');
+    SaveStringToFile(BinDir + '\dinkydump.cmd',    '@echo off' + #13#10 + '"%~dp0dinky.exe" dump %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkyrestore.cmd', '@echo off' + #13#10 + '"%~dp0dinky.exe" restore %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkybackup.cmd',  '@echo off' + #13#10 + '"%~dp0dinky.exe" backup %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkyexport.cmd',  '@echo off' + #13#10 + '"%~dp0dinky.exe" export %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkyadmin.cmd',   '@echo off' + #13#10 + '"%~dp0dinky.exe" admin %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkycheck.cmd',   '@echo off' + #13#10 + '"%~dp0dinky.exe" check %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkytop.cmd',     '@echo off' + #13#10 + '"%~dp0dinky.exe" top %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkybench.cmd',   '@echo off' + #13#10 + '"%~dp0dinky.exe" bench %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkydiff.cmd',    '@echo off' + #13#10 + '"%~dp0dinky.exe" diff %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkykb.cmd',      '@echo off' + #13#10 + '"%~dp0dinky.exe" kb %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinkyd.cmd',       '@echo off' + #13#10 + '"%~dp0dinky.exe" serve %*' + #13#10, False);
+  end;
+end;
+
 function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;

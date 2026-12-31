@@ -534,6 +534,95 @@ fn top_and_admin_ai_work_against_live_server_without_hanging() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.starts_with("!err dinky: "));
 
+    // Wave A: `dinky ready --ai` against live server.
+    let out = Command::new(dinky_bin())
+        .args([
+            "ready",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "-D",
+            "alpha",
+            "--timeout",
+            "2",
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ready stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with("@dinky cmd=ready ok=true "),
+        "stdout={stdout}"
+    );
+
+    // Wave A: `dinky dump --all-databases -o <dir>/ --compress zst --ai`
+    let dump_dir = dir.join("all_dumps");
+    fs::create_dir_all(&dump_dir).unwrap();
+    let out = Command::new(dinky_bin())
+        .args([
+            "dump",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            &port_str,
+            "--all-databases",
+            "--compress",
+            "zst",
+            "-o",
+            dump_dir.to_str().unwrap(),
+            "--ai",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "dump all stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with("@dinky cmd=dump ok=true all_databases=true dbs=2 "),
+        "stdout={stdout}"
+    );
+    assert!(dump_dir.join("alpha.sql.zst").is_file());
+    assert!(dump_dir.join("beta.sql.zst").is_file());
+
+    // Wave A: Real `dinkydump` symlink multi-call argv[0] dispatch on Unix.
+    #[cfg(unix)]
+    {
+        let link = dir.join("dinkydump");
+        std::os::unix::fs::symlink(dinky_bin(), &link).unwrap();
+        let ver = Command::new(&link).arg("--version").output().unwrap();
+        assert!(ver.status.success());
+        let ver_out = String::from_utf8(ver.stdout).unwrap();
+        assert!(ver_out.starts_with("dinkydump (dinkydb "), "ver={ver_out}");
+
+        let dry = Command::new(&link)
+            .args([
+                dir.join("alpha.dinky").to_str().unwrap(),
+                "--dry-run",
+                "--ai",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            dry.status.success(),
+            "dinkydump stderr={}",
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        let dry_out = String::from_utf8(dry.stdout).unwrap();
+        assert!(
+            dry_out.starts_with("@dinky cmd=dump ok=true "),
+            "dry_out={dry_out}"
+        );
+    }
+
     drop(srv);
     let _ = fs::remove_dir_all(&dir);
 }

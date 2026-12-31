@@ -1,10 +1,13 @@
-//! Wave 1 portable data movement: `dinky dump` (local & remote SQL dump with optional zstd
-//! compression) and `dinky restore` (SQL replay + fast streaming CSV/TSV/NDJSON loader).
+//! Wave 1 & Wave A portable data movement: streaming `dinky dump` / `dinkydump` (local & remote
+//! SQL dump with streaming zstd/gzip, `--all-databases`, `--exclude-table`, `--where`,
+//! `--drop-table`, `--if-not-exists`, `--dry-run`, and `--ai`/`--json` receipts) and
+//! `dinky restore` / `dinkyrestore` (SQL replay + fast streaming CSV/TSV/NDJSON loader).
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -19,41 +22,354 @@ use dinkydb::{
 use dinkydb_codec::http::{
     HttpCompressionPreset, HttpDecodeLimits, HttpDecoder, HttpEncoder, HttpEncoding,
 };
+use dinkydb_sec::Blake3Hasher;
 use dinkydb_server::DinkyClient;
+use serde::Serialize;
 
+use crate::ai;
 use crate::ops::{encode_hex, read_password_file, RemoteConnArgs};
 
 const CATALOG_TABLE: &str = "_dinky_catalog";
 const STATS_TABLE: &str = "_dinky_stats";
+const STREAM_BUF_BYTES: usize = 64 * 1024;
 
-enum Target {
+pub(crate) enum Target {
     Local(PathBuf),
     Remote(RemoteConnArgs),
 }
 
 // ============================================================================
-// 1. `dinky dump` — Portable SQL DDL + Data Dump (Local or Remote DNKY v2)
+// Streaming Output Sink (plain, atomic file, streaming zstd/gzip, or dry-run)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamCompression {
+    None,
+    Zstd,
+    Gzip,
+}
+
+impl StreamCompression {
+    pub(crate) fn from_path(path: &Path) -> Self {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("zst") => Self::Zstd,
+            Some("gz") => Self::Gzip,
+            _ => Self::None,
+        }
+    }
+
+    pub(crate) fn parse_flag(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "plain" | "off" => Some(Self::None),
+            "zst" | "zstd" => Some(Self::Zstd),
+            "gz" | "gzip" => Some(Self::Gzip),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ext(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Zstd => ".zst",
+            Self::Gzip => ".gz",
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SinkStats {
+    pub raw_bytes: u64,
+    pub out_bytes: u64,
+    pub blake3_hex: String,
+}
+
+enum SinkDest {
+    Stdout(BufWriter<io::Stdout>),
+    TempFile {
+        writer: BufWriter<File>,
+        tmp_path: PathBuf,
+        final_path: PathBuf,
+    },
+    Null,
+}
+
+/// Streaming byte sink with optional zstd/gzip compression, atomic file rename,
+/// and incremental BLAKE3 hashing of emitted output bytes.
+pub(crate) struct DumpSink {
+    dest: SinkDest,
+    encoder: Option<HttpEncoder>,
+    scratch: BytesMut,
+    hasher: Blake3Hasher,
+    raw_bytes: u64,
+    out_bytes: u64,
+    finished: bool,
+}
+
+impl DumpSink {
+    pub(crate) fn stdout() -> Self {
+        Self {
+            dest: SinkDest::Stdout(BufWriter::with_capacity(STREAM_BUF_BYTES, io::stdout())),
+            encoder: None,
+            scratch: BytesMut::new(),
+            hasher: Blake3Hasher::new(),
+            raw_bytes: 0,
+            out_bytes: 0,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn null(compression: StreamCompression) -> Result<Self, String> {
+        let encoder = Self::make_encoder(compression)?;
+        Ok(Self {
+            dest: SinkDest::Null,
+            encoder,
+            scratch: BytesMut::with_capacity(STREAM_BUF_BYTES),
+            hasher: Blake3Hasher::new(),
+            raw_bytes: 0,
+            out_bytes: 0,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn file(dest_path: &Path, compression: StreamCompression) -> Result<Self, String> {
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed creating directory '{}': {e}", parent.display())
+                })?;
+            }
+        }
+        let mut tmp_os = dest_path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
+        let file = File::create(&tmp_path)
+            .map_err(|e| format!("failed creating '{}': {e}", tmp_path.display()))?;
+        let encoder = Self::make_encoder(compression)?;
+        Ok(Self {
+            dest: SinkDest::TempFile {
+                writer: BufWriter::with_capacity(STREAM_BUF_BYTES, file),
+                tmp_path,
+                final_path: dest_path.to_path_buf(),
+            },
+            encoder,
+            scratch: BytesMut::with_capacity(STREAM_BUF_BYTES),
+            hasher: Blake3Hasher::new(),
+            raw_bytes: 0,
+            out_bytes: 0,
+            finished: false,
+        })
+    }
+
+    fn make_encoder(compression: StreamCompression) -> Result<Option<HttpEncoder>, String> {
+        match compression {
+            StreamCompression::None => Ok(None),
+            StreamCompression::Zstd => {
+                HttpEncoder::new(HttpEncoding::Zstd, HttpCompressionPreset::Balanced)
+                    .map(Some)
+                    .map_err(|e| format!("zstd encoder init failed: {e}"))
+            }
+            StreamCompression::Gzip => {
+                HttpEncoder::new(HttpEncoding::Gzip, HttpCompressionPreset::Balanced)
+                    .map(Some)
+                    .map_err(|e| format!("gzip encoder init failed: {e}"))
+            }
+        }
+    }
+
+    pub(crate) fn raw_bytes(&self) -> u64 {
+        self.raw_bytes
+    }
+
+    pub(crate) fn write_bytes(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.raw_bytes = self.raw_bytes.saturating_add(data.len() as u64);
+        if let Some(ref mut enc) = self.encoder {
+            enc.push_chunk(data, &mut self.scratch)
+                .map_err(|e| format!("compression failed: {e}"))?;
+            if self.scratch.len() >= STREAM_BUF_BYTES {
+                self.flush_scratch()?;
+            }
+        } else {
+            self.write_encoded(data)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_str(&mut self, s: &str) -> Result<(), String> {
+        self.write_bytes(s.as_bytes())
+    }
+
+    fn flush_scratch(&mut self) -> Result<(), String> {
+        if self.scratch.is_empty() {
+            return Ok(());
+        }
+        let chunk = self.scratch.split();
+        self.write_encoded(&chunk)
+    }
+
+    fn write_encoded(&mut self, encoded: &[u8]) -> Result<(), String> {
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        self.hasher.update(encoded);
+        self.out_bytes = self.out_bytes.saturating_add(encoded.len() as u64);
+        match &mut self.dest {
+            SinkDest::Stdout(w) => w
+                .write_all(encoded)
+                .map_err(|e| format!("stdout write error: {e}")),
+            SinkDest::TempFile { writer, .. } => writer
+                .write_all(encoded)
+                .map_err(|e| format!("file write error: {e}")),
+            SinkDest::Null => Ok(()),
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Result<SinkStats, String> {
+        if let Some(mut enc) = self.encoder.take() {
+            enc.finish(&mut self.scratch)
+                .map_err(|e| format!("compression finish failed: {e}"))?;
+        }
+        self.flush_scratch()?;
+
+        match &mut self.dest {
+            SinkDest::Stdout(w) => w.flush().map_err(|e| format!("stdout flush error: {e}"))?,
+            SinkDest::TempFile {
+                writer,
+                tmp_path,
+                final_path,
+            } => {
+                writer
+                    .flush()
+                    .map_err(|e| format!("file flush error: {e}"))?;
+                let tmp = tmp_path.clone();
+                let dst = final_path.clone();
+                // Drop writer handle before rename (required on Windows).
+                self.dest = SinkDest::Null;
+                fs::rename(&tmp, &dst).map_err(|e| {
+                    let _ = fs::remove_file(&tmp);
+                    format!("atomic rename to '{}' failed: {e}", dst.display())
+                })?;
+            }
+            SinkDest::Null => {}
+        }
+        self.finished = true;
+        Ok(SinkStats {
+            raw_bytes: self.raw_bytes,
+            out_bytes: self.out_bytes,
+            blake3_hex: self.hasher.finalize_hex(),
+        })
+    }
+}
+
+impl Drop for DumpSink {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let SinkDest::TempFile { tmp_path, .. } = &self.dest {
+                let _ = fs::remove_file(tmp_path);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. `dinky dump` / `dinkydump` — Streaming Portable SQL DDL + Data Dump
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct DumpOptions {
+    schema_only: bool,
+    data_only: bool,
+    include_tables: HashSet<String>,
+    exclude_tables: HashSet<String>,
+    where_clause: Option<String>,
+    drop_table: bool,
+    if_not_exists: bool,
+    batch_size: usize,
+}
+
+impl DumpOptions {
+    fn allows_table(&self, name: &str) -> bool {
+        if self.exclude_tables.contains(name) {
+            return false;
+        }
+        self.include_tables.is_empty() || self.include_tables.contains(name)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TableDumpStat {
+    database: Option<String>,
+    table: String,
+    rows: u64,
+    raw_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DumpFileSummary {
+    database: String,
+    output: String,
+    tables: usize,
+    rows: u64,
+    raw_bytes: u64,
+    out_bytes: u64,
+    blake3: String,
+}
+
 pub fn run_dump(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky dump (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW> | --password-file <PATH>] [--schema-only | --data-only] [--table <NAME>]... [--batch-size <N>] [-o <out.sql[.zst]>]";
+    let usage = "usage: dinky dump (<path.dinky> | -h <HOST> [-P <PORT>] (-D <DB> | --all-databases) | -S <SOCK> (-D <DB> | --all-databases)) [-p <PW> | --password-file <PATH>] [--schema-only | --data-only] [--table <NAME>]... [--exclude-table <NAME>]... [--where <EXPR>] [--drop-table] [--if-not-exists] [--batch-size <N>] [--compress none|zst|gz] [--dry-run] [-o <out.sql[.zst|.gz] | dir/>] [--json | --ai] [--top <N>]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
 
     let mut local_path: Option<PathBuf> = None;
     let mut remote = RemoteConnArgs::default();
     let mut is_remote = false;
+    let mut all_databases = false;
     let mut schema_only = false;
     let mut data_only = false;
     let mut only_tables: Vec<String> = Vec::new();
+    let mut exclude_tables: Vec<String> = Vec::new();
+    let mut where_clause: Option<String> = None;
+    let mut drop_table = false;
+    let mut if_not_exists = false;
     let mut batch_size: usize = 250;
+    let mut compress_override: Option<StreamCompression> = None;
+    let mut dry_run = false;
     let mut out_path: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut ai_out = false;
+    let mut top = ai::DEFAULT_TOP;
+
+    let fail = |msg: &str, hint: Option<&str>| -> ExitCode {
+        if wants_ai {
+            ai::print_err(msg, hint);
+        } else if let Some(h) = hint {
+            eprintln!("error: {msg}\n{h}");
+        } else {
+            eprintln!("error: {msg}");
+        }
+        ExitCode::FAILURE
+    };
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--host" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --host requires a value");
-                    return ExitCode::FAILURE;
+                    return fail("--host requires a value", None);
                 };
                 remote.host = v.clone();
                 is_remote = true;
@@ -61,12 +377,10 @@ pub fn run_dump(args: &[String]) -> ExitCode {
             }
             "-P" | "--port" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --port requires a value");
-                    return ExitCode::FAILURE;
+                    return fail("--port requires a value", None);
                 };
                 let Ok(p) = v.parse::<u16>() else {
-                    eprintln!("error: invalid port '{v}'");
-                    return ExitCode::FAILURE;
+                    return fail(&format!("invalid port '{v}'"), None);
                 };
                 remote.port = p;
                 is_remote = true;
@@ -74,8 +388,7 @@ pub fn run_dump(args: &[String]) -> ExitCode {
             }
             "-S" | "--socket" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --socket requires a path");
-                    return ExitCode::FAILURE;
+                    return fail("--socket requires a path", None);
                 };
                 remote.socket = Some(PathBuf::from(v));
                 is_remote = true;
@@ -83,32 +396,31 @@ pub fn run_dump(args: &[String]) -> ExitCode {
             }
             "-D" | "--database" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --database requires a name");
-                    return ExitCode::FAILURE;
+                    return fail("--database requires a name", None);
                 };
                 remote.database = Some(v.clone());
                 is_remote = true;
                 i += 2;
             }
+            "--all-databases" | "-A" => {
+                all_databases = true;
+                is_remote = true;
+                i += 1;
+            }
             "-p" | "--password" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --password requires a value");
-                    return ExitCode::FAILURE;
+                    return fail("--password requires a value", None);
                 };
                 remote.password = Some(v.clone());
                 i += 2;
             }
             "--password-file" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --password-file requires a path");
-                    return ExitCode::FAILURE;
+                    return fail("--password-file requires a path", None);
                 };
                 match read_password_file(Path::new(v)) {
                     Ok(pw) => remote.password = Some(pw),
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
-                    }
+                    Err(e) => return fail(&e, None),
                 }
                 i += 2;
             }
@@ -122,30 +434,80 @@ pub fn run_dump(args: &[String]) -> ExitCode {
             }
             "-t" | "--table" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --table requires a table name");
-                    return ExitCode::FAILURE;
+                    return fail("--table requires a table name", None);
                 };
                 only_tables.push(v.clone());
                 i += 2;
             }
+            "--exclude-table" | "--ignore-table" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("--exclude-table requires a table name", None);
+                };
+                exclude_tables.push(v.clone());
+                i += 2;
+            }
+            "-w" | "--where" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("--where requires a SQL predicate expression", None);
+                };
+                where_clause = Some(v.clone());
+                i += 2;
+            }
+            "--drop-table" | "--add-drop-table" => {
+                drop_table = true;
+                i += 1;
+            }
+            "--if-not-exists" => {
+                if_not_exists = true;
+                i += 1;
+            }
             "--batch-size" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --batch-size requires an integer");
-                    return ExitCode::FAILURE;
+                    return fail("--batch-size requires an integer", None);
                 };
                 let Ok(n) = v.parse::<usize>() else {
-                    eprintln!("error: invalid --batch-size '{v}'");
-                    return ExitCode::FAILURE;
+                    return fail(&format!("invalid --batch-size '{v}'"), None);
                 };
                 batch_size = n.max(1);
                 i += 2;
             }
+            "--compress" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("--compress requires none|zst|gz", None);
+                };
+                let Some(c) = StreamCompression::parse_flag(v) else {
+                    return fail(
+                        &format!("invalid --compress '{v}' (expected none|zst|gz)"),
+                        None,
+                    );
+                };
+                compress_override = Some(c);
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
             "-o" | "--output" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --output requires a file path");
-                    return ExitCode::FAILURE;
+                    return fail("--output requires a file or directory path", None);
                 };
                 out_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                match ai::parse_top_arg(args.get(i + 1)) {
+                    Ok(n) => top = n,
+                    Err(msg) => return fail(&msg, None),
+                }
                 i += 2;
             }
             "--help" => {
@@ -157,112 +519,428 @@ pub fn run_dump(args: &[String]) -> ExitCode {
                 i += 1;
             }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
-                return ExitCode::FAILURE;
+                return fail(&format!("unexpected argument '{other}'"), Some(usage));
             }
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
     if schema_only && data_only {
-        eprintln!("error: --schema-only and --data-only are mutually exclusive");
-        return ExitCode::FAILURE;
+        return fail("--schema-only and --data-only are mutually exclusive", None);
+    }
+    if all_databases && local_path.is_some() {
+        return fail(
+            "--all-databases is for remote servers (omit local <path.dinky>)",
+            None,
+        );
+    }
+    if all_databases && remote.database.is_some() {
+        return fail(
+            "--all-databases and -D/--database are mutually exclusive",
+            None,
+        );
+    }
+    if (ai_out || json_out) && out_path.is_none() && !dry_run {
+        return fail(
+            "--ai and --json require -o <path> or --dry-run (cannot mix raw SQL stdout with structured metadata)",
+            Some("pass -o dump.sql.zst --ai or --dry-run --ai"),
+        );
+    }
+
+    let opts = DumpOptions {
+        schema_only,
+        data_only,
+        include_tables: only_tables.into_iter().collect(),
+        exclude_tables: exclude_tables.into_iter().collect(),
+        where_clause,
+        drop_table,
+        if_not_exists,
+        batch_size,
+    };
+
+    let t0 = Instant::now();
+
+    // 1. Multi-database remote dump (`--all-databases`)
+    if all_databases {
+        return run_dump_all_databases(
+            &remote,
+            &opts,
+            out_path.as_deref(),
+            compress_override,
+            dry_run,
+            ai_out,
+            json_out,
+            top,
+            t0,
+        );
     }
 
     let target = if let Some(p) = local_path {
         Target::Local(p)
     } else if is_remote {
         if remote.database.is_none() {
-            eprintln!("error: remote dump requires -D <database>");
-            return ExitCode::FAILURE;
+            return fail(
+                "remote dump requires -D <database> or --all-databases",
+                Some(usage),
+            );
         }
         Target::Remote(remote)
     } else {
-        eprintln!("{usage}");
-        return ExitCode::FAILURE;
+        return fail(
+            "missing <path.dinky> or remote connection flags",
+            Some(usage),
+        );
     };
 
-    let t0 = Instant::now();
-    let mut sql_buf = Vec::<u8>::with_capacity(64 * 1024);
-    let table_filter: HashSet<String> = only_tables.into_iter().collect();
+    let compression = match (compress_override, out_path.as_deref()) {
+        (Some(c), _) => c,
+        (None, Some(p)) => StreamCompression::from_path(p),
+        (None, None) => StreamCompression::None,
+    };
 
+    let mut sink = match (dry_run, out_path.as_deref()) {
+        (true, _) => match DumpSink::null(compression) {
+            Ok(s) => s,
+            Err(e) => return fail(&e, None),
+        },
+        (false, Some(dest)) => match DumpSink::file(dest, compression) {
+            Ok(s) => s,
+            Err(e) => return fail(&e, None),
+        },
+        (false, None) => DumpSink::stdout(),
+    };
+
+    let mut table_stats = Vec::new();
     let res = match target {
-        Target::Local(ref p) => dump_local(
-            p,
-            schema_only,
-            data_only,
-            &table_filter,
-            batch_size,
-            &mut sql_buf,
-        ),
-        Target::Remote(ref r) => dump_remote(
-            r,
-            schema_only,
-            data_only,
-            &table_filter,
-            batch_size,
-            &mut sql_buf,
-        ),
+        Target::Local(ref p) => dump_local_into(p, &opts, &mut sink, &mut table_stats),
+        Target::Remote(ref r) => dump_remote_into(r, &opts, &mut sink, &mut table_stats),
     };
 
     let (tables_dumped, rows_dumped) = match res {
         Ok(counts) => counts,
-        Err(e) => {
-            eprintln!("dump error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return fail(&format!("dump error: {e}"), None),
     };
 
-    if let Some(ref dest) = out_path {
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        let ext = dest
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        let write_res = match ext.as_deref() {
-            Some("zst") => compress_with_sqwsh(HttpEncoding::Zstd, &sql_buf)
-                .map_err(io::Error::other)
-                .and_then(|compressed| fs::write(dest, compressed)),
-            Some("gz") => compress_with_sqwsh(HttpEncoding::Gzip, &sql_buf)
-                .map_err(io::Error::other)
-                .and_then(|compressed| fs::write(dest, compressed)),
-            _ => fs::write(dest, &sql_buf),
-        };
-        if let Err(e) = write_res {
-            eprintln!("dump error writing '{}': {e}", dest.display());
-            return ExitCode::FAILURE;
-        }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "dumped {tables_dumped} table(s), {rows_dumped} row(s) -> {} ({ms:.2} ms)",
-            dest.display()
-        );
+    let stats = match sink.finish() {
+        Ok(s) => s,
+        Err(e) => return fail(&format!("dump finalize error: {e}"), None),
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let ratio = if stats.out_bytes > 0 {
+        stats.raw_bytes as f64 / stats.out_bytes as f64
     } else {
-        let mut stdout = BufWriter::new(io::stdout().lock());
-        if let Err(e) = stdout.write_all(&sql_buf).and_then(|_| stdout.flush()) {
-            eprintln!("dump write error: {e}");
-            return ExitCode::FAILURE;
-        }
+        1.0
+    };
+    let out_label = if dry_run {
+        "(dry-run)".to_string()
+    } else {
+        out_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "stdout".to_string())
+    };
+
+    if ai_out {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "@dinky cmd=dump ok=true output={} compress={} dry_run={} tables={} rows={} raw_kib={} out_kib={} ratio={} blake3={} ms={}",
+            ai::sanitize_ai_path_scalar(&out_label, ai::DEFAULT_AI_PATH_CAP),
+            compression.as_str(),
+            dry_run,
+            tables_dumped,
+            rows_dumped,
+            ai::format_kib_1(stats.raw_bytes),
+            ai::format_kib_1(stats.out_bytes),
+            ai::format_f64_2(ratio),
+            &stats.blake3_hex[..16],
+            ai::format_f64_2(ms),
+        );
+        emit_table_stats_ai(&mut out, &table_stats, top);
+        print!("{out}");
+    } else if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "output": out_label,
+                "compression": compression.as_str(),
+                "dry_run": dry_run,
+                "tables": tables_dumped,
+                "rows": rows_dumped,
+                "raw_bytes": stats.raw_bytes,
+                "out_bytes": stats.out_bytes,
+                "compression_ratio": ratio,
+                "blake3": stats.blake3_hex,
+                "elapsed_ms": ms,
+                "table_stats": table_stats,
+            })
+        );
+    } else if out_path.is_some() || dry_run {
+        eprintln!(
+            "dumped {tables_dumped} table(s), {rows_dumped} row(s) -> {out_label} (raw={} B, out={} B, blake3={}, {ms:.2} ms)",
+            stats.raw_bytes,
+            stats.out_bytes,
+            &stats.blake3_hex[..16]
+        );
     }
 
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_dump_all_databases(
+    remote: &RemoteConnArgs,
+    opts: &DumpOptions,
+    out_path: Option<&Path>,
+    compress_override: Option<StreamCompression>,
+    dry_run: bool,
+    ai_out: bool,
+    json_out: bool,
+    top: usize,
+    t0: Instant,
+) -> ExitCode {
+    let fail = |msg: &str| -> ExitCode {
+        if ai_out {
+            ai::print_err(msg, None);
+        } else {
+            eprintln!("dump error: {msg}");
+        }
+        ExitCode::FAILURE
+    };
+
+    let mut client = match remote.connect() {
+        Ok(c) => c,
+        Err(e) => return fail(&e),
+    };
+    let mut dbs = match client.list_databases() {
+        Ok(list) => list,
+        Err(e) => return fail(&format!("list_databases failed: {e}")),
+    };
+    dbs.sort_by(|a, b| a.name.cmp(&b.name));
+    drop(client);
+
+    // Determine directory-per-DB mode vs single combined stream.
+    let dir_target = out_path.filter(|p| {
+        p.is_dir() || p.to_string_lossy().ends_with('/') || p.to_string_lossy().ends_with('\\')
+    });
+
+    let mut table_stats = Vec::new();
+    let mut files = Vec::new();
+    let mut total_tables = 0usize;
+    let mut total_rows = 0u64;
+    let mut total_raw = 0u64;
+    let mut total_out = 0u64;
+    let mut final_blake3 = String::new();
+
+    if let Some(dir) = dir_target {
+        if !dry_run {
+            if let Err(e) = fs::create_dir_all(dir) {
+                return fail(&format!("failed creating '{}': {e}", dir.display()));
+            }
+        }
+        let comp = compress_override.unwrap_or(StreamCompression::None);
+        for db_info in &dbs {
+            let file_name = format!("{}.sql{}", db_info.name, comp.ext());
+            let file_path = dir.join(file_name);
+            let mut sink = if dry_run {
+                match DumpSink::null(comp) {
+                    Ok(s) => s,
+                    Err(e) => return fail(&e),
+                }
+            } else {
+                match DumpSink::file(&file_path, comp) {
+                    Ok(s) => s,
+                    Err(e) => return fail(&e),
+                }
+            };
+            let mut db_conn = remote.clone();
+            db_conn.database = Some(db_info.name.clone());
+            let (t_cnt, r_cnt) = match dump_remote_into(&db_conn, opts, &mut sink, &mut table_stats)
+            {
+                Ok(c) => c,
+                Err(e) => return fail(&format!("database '{}': {e}", db_info.name)),
+            };
+            let st = match sink.finish() {
+                Ok(s) => s,
+                Err(e) => return fail(&e),
+            };
+            total_tables += t_cnt;
+            total_rows += r_cnt;
+            total_raw = total_raw.saturating_add(st.raw_bytes);
+            total_out = total_out.saturating_add(st.out_bytes);
+            files.push(DumpFileSummary {
+                database: db_info.name.clone(),
+                output: if dry_run {
+                    format!("(dry-run)/{}.sql{}", db_info.name, comp.ext())
+                } else {
+                    file_path.display().to_string()
+                },
+                tables: t_cnt,
+                rows: r_cnt,
+                raw_bytes: st.raw_bytes,
+                out_bytes: st.out_bytes,
+                blake3: st.blake3_hex,
+            });
+        }
+    } else {
+        let comp = match (compress_override, out_path) {
+            (Some(c), _) => c,
+            (None, Some(p)) => StreamCompression::from_path(p),
+            (None, None) => StreamCompression::None,
+        };
+        let mut sink = match (dry_run, out_path) {
+            (true, _) => match DumpSink::null(comp) {
+                Ok(s) => s,
+                Err(e) => return fail(&e),
+            },
+            (false, Some(p)) => match DumpSink::file(p, comp) {
+                Ok(s) => s,
+                Err(e) => return fail(&e),
+            },
+            (false, None) => DumpSink::stdout(),
+        };
+        for db_info in &dbs {
+            if let Err(e) = sink.write_str(&format!(
+                "\n-- ============================================================================\n-- Database: {}\n-- ============================================================================\n",
+                db_info.name
+            )) {
+                return fail(&e);
+            }
+            let mut db_conn = remote.clone();
+            db_conn.database = Some(db_info.name.clone());
+            let (t_cnt, r_cnt) = match dump_remote_into(&db_conn, opts, &mut sink, &mut table_stats)
+            {
+                Ok(c) => c,
+                Err(e) => return fail(&format!("database '{}': {e}", db_info.name)),
+            };
+            total_tables += t_cnt;
+            total_rows += r_cnt;
+        }
+        let st = match sink.finish() {
+            Ok(s) => s,
+            Err(e) => return fail(&e),
+        };
+        total_raw = st.raw_bytes;
+        total_out = st.out_bytes;
+        final_blake3 = st.blake3_hex;
+    }
+
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let ratio = if total_out > 0 {
+        total_raw as f64 / total_out as f64
+    } else {
+        1.0
+    };
+    let out_label = if dry_run {
+        "(dry-run)".to_string()
+    } else {
+        out_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "stdout".to_string())
+    };
+
+    if ai_out {
+        let mut out = String::new();
+        let hash_short = if final_blake3.len() >= 16 {
+            &final_blake3[..16]
+        } else {
+            "per-db"
+        };
+        let _ = writeln!(
+            out,
+            "@dinky cmd=dump ok=true all_databases=true dbs={} output={} dry_run={} tables={} rows={} raw_kib={} out_kib={} ratio={} blake3={} ms={}",
+            dbs.len(),
+            ai::sanitize_ai_path_scalar(&out_label, ai::DEFAULT_AI_PATH_CAP),
+            dry_run,
+            total_tables,
+            total_rows,
+            ai::format_kib_1(total_raw),
+            ai::format_kib_1(total_out),
+            ai::format_f64_2(ratio),
+            hash_short,
+            ai::format_f64_2(ms),
+        );
+        emit_table_stats_ai(&mut out, &table_stats, top);
+        print!("{out}");
+    } else if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "all_databases": true,
+                "databases": dbs.len(),
+                "output": out_label,
+                "dry_run": dry_run,
+                "tables": total_tables,
+                "rows": total_rows,
+                "raw_bytes": total_raw,
+                "out_bytes": total_out,
+                "compression_ratio": ratio,
+                "blake3": (!final_blake3.is_empty()).then_some(&final_blake3),
+                "files": (!files.is_empty()).then_some(&files),
+                "elapsed_ms": ms,
+                "table_stats": table_stats,
+            })
+        );
+    } else if out_path.is_some() || dry_run {
+        eprintln!(
+            "dumped {} database(s), {total_tables} table(s), {total_rows} row(s) -> {out_label} ({ms:.2} ms)",
+            dbs.len()
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn emit_table_stats_ai(out: &mut String, stats: &[TableDumpStat], top: usize) {
+    if stats.is_empty() {
+        return;
+    }
+    let total = stats.len();
+    let shown = ai::effective_limit(top, total);
+    let has_db = stats.iter().any(|s| s.database.is_some());
+    if has_db {
+        let _ = writeln!(out, "#tables[{shown}/{total}]\tdb\tname\trows\traw_kib");
+        for ts in stats.iter().take(shown) {
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}\t{}",
+                ai::sanitize_ai_cell(ts.database.as_deref().unwrap_or("-"), 48),
+                ai::sanitize_ai_cell(&ts.table, 64),
+                ts.rows,
+                ai::format_kib_1(ts.raw_bytes),
+            );
+        }
+    } else {
+        let _ = writeln!(out, "#tables[{shown}/{total}]\tname\trows\traw_kib");
+        for ts in stats.iter().take(shown) {
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}",
+                ai::sanitize_ai_cell(&ts.table, 64),
+                ts.rows,
+                ai::format_kib_1(ts.raw_bytes),
+            );
+        }
+    }
+    ai::emit_omitted(out, shown, total, &format!("--top {total}"));
+}
+
 struct CatalogDdl {
     tables: Vec<(String, String)>,
-    indexes: Vec<String>,
+    indexes: Vec<(Option<String>, String)>,
     views: Vec<String>,
-    triggers: Vec<String>,
+    triggers: Vec<(Option<String>, String)>,
 }
 
 fn parse_catalog_entries(entries: Vec<(Vec<u8>, Vec<u8>)>) -> CatalogDdl {
     let mut tables: Vec<(i64, String, String)> = Vec::new();
-    let mut indexes: Vec<(i64, String)> = Vec::new();
+    let mut indexes: Vec<(i64, Option<String>, String)> = Vec::new();
     let mut views: Vec<(i64, String)> = Vec::new();
-    let mut triggers: Vec<(i64, String)> = Vec::new();
+    let mut triggers: Vec<(i64, Option<String>, String)> = Vec::new();
 
     for (k, v) in entries {
         let Ok(key_str) = std::str::from_utf8(&k) else {
@@ -282,34 +960,74 @@ fn parse_catalog_entries(entries: Vec<(Vec<u8>, Vec<u8>)>) -> CatalogDdl {
         } else if let Some(tbl) = key_str.strip_prefix("vtable:") {
             tables.push((*seq, tbl.to_string(), ddl.clone()));
         } else if key_str.starts_with("index:") {
-            indexes.push((*seq, ddl.clone()));
+            let owner = extract_on_table_name(ddl);
+            indexes.push((*seq, owner, ddl.clone()));
         } else if key_str.starts_with("view:") {
             views.push((*seq, ddl.clone()));
         } else if key_str.starts_with("trigger:") {
-            triggers.push((*seq, ddl.clone()));
+            let owner = extract_on_table_name(ddl);
+            triggers.push((*seq, owner, ddl.clone()));
         }
     }
 
     tables.sort_by_key(|(s, _, _)| *s);
-    indexes.sort_by_key(|(s, _)| *s);
+    indexes.sort_by_key(|(s, _, _)| *s);
     views.sort_by_key(|(s, _)| *s);
-    triggers.sort_by_key(|(s, _)| *s);
+    triggers.sort_by_key(|(s, _, _)| *s);
 
     CatalogDdl {
         tables: tables.into_iter().map(|(_, n, d)| (n, d)).collect(),
-        indexes: indexes.into_iter().map(|(_, d)| d).collect(),
+        indexes: indexes.into_iter().map(|(_, o, d)| (o, d)).collect(),
         views: views.into_iter().map(|(_, d)| d).collect(),
-        triggers: triggers.into_iter().map(|(_, d)| d).collect(),
+        triggers: triggers.into_iter().map(|(_, o, d)| (o, d)).collect(),
     }
 }
 
-fn dump_local(
+/// Extracts the target table name after `ON` in `CREATE [UNIQUE] INDEX ... ON <tbl>` or
+/// `CREATE TRIGGER ... ON <tbl>` DDL so `--table` / `--exclude-table` filters preserve them.
+fn extract_on_table_name(ddl: &str) -> Option<String> {
+    let mut tokens = ddl.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok.eq_ignore_ascii_case("ON") {
+            let next = tokens.next()?;
+            let cleaned = next
+                .split('(')
+                .next()
+                .unwrap_or(next)
+                .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']' | ';'));
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_create_table_if_not_exists(ddl: &str) -> String {
+    let trimmed = ddl.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("CREATE TABLE ") && !upper.starts_with("CREATE TABLE IF NOT EXISTS ") {
+        format!(
+            "CREATE TABLE IF NOT EXISTS {}",
+            &trimmed["CREATE TABLE ".len()..]
+        )
+    } else if upper.starts_with("CREATE VIRTUAL TABLE ")
+        && !upper.starts_with("CREATE VIRTUAL TABLE IF NOT EXISTS ")
+    {
+        format!(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS {}",
+            &trimmed["CREATE VIRTUAL TABLE ".len()..]
+        )
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn dump_local_into(
     path: &Path,
-    schema_only: bool,
-    data_only: bool,
-    filter: &HashSet<String>,
-    batch_size: usize,
-    out: &mut Vec<u8>,
+    opts: &DumpOptions,
+    sink: &mut DumpSink,
+    table_stats: &mut Vec<TableDumpStat>,
 ) -> Result<(usize, u64), String> {
     let db = Database::open_read_only(path, DinkyConfig::for_profile(NamedProfile::EdgeFlash))
         .map_err(|e| format!("failed opening '{}': {e}", path.display()))?;
@@ -328,20 +1046,28 @@ fn dump_local(
     let catalog = parse_catalog_entries(catalog_entries);
     let qe = db.query_engine();
 
-    write_dump_header(out, &path.display().to_string());
-    if !data_only {
+    write_dump_header(sink, &path.display().to_string())?;
+    if !opts.data_only {
         for (tbl, ddl) in &catalog.tables {
-            if !filter.is_empty() && !filter.contains(tbl) {
+            if !opts.allows_table(tbl) {
                 continue;
             }
-            emit_ddl_stmt(out, ddl);
+            if opts.drop_table {
+                sink.write_str(&format!("DROP TABLE IF EXISTS {};\n", quote_ident(tbl)))?;
+            }
+            let stmt = if opts.if_not_exists {
+                rewrite_create_table_if_not_exists(ddl)
+            } else {
+                ddl.clone()
+            };
+            emit_ddl_stmt(sink, &stmt)?;
         }
     }
 
     let mut tables_dumped = 0usize;
     let mut rows_dumped = 0u64;
 
-    if !schema_only {
+    if !opts.schema_only {
         let target_tables: Vec<String> = if !catalog.tables.is_empty() {
             catalog.tables.iter().map(|(n, _)| n.clone()).collect()
         } else {
@@ -351,53 +1077,67 @@ fn dump_local(
                 .collect()
         };
 
-        writeln!(out, "\nBEGIN;").unwrap();
+        sink.write_str("\nBEGIN;\n")?;
         for tbl in target_tables {
-            if !filter.is_empty() && !filter.contains(&tbl) {
+            if !opts.allows_table(&tbl) {
                 continue;
             }
-            let sql = format!("SELECT * FROM {};", quote_ident(&tbl));
+            let before_bytes = sink.raw_bytes();
+            let sql = match opts.where_clause.as_deref() {
+                Some(w) => format!("SELECT * FROM {} WHERE {w};", quote_ident(&tbl)),
+                None => format!("SELECT * FROM {};", quote_ident(&tbl)),
+            };
             match qe.execute_sql(&sql) {
                 Ok(ExecResult::Rows { columns, rows }) => {
                     tables_dumped += 1;
-                    rows_dumped += rows.len() as u64;
-                    emit_insert_batches(out, &tbl, &columns, &rows, batch_size);
+                    let r_cnt = rows.len() as u64;
+                    rows_dumped += r_cnt;
+                    emit_insert_batches(sink, &tbl, &columns, &rows, opts.batch_size)?;
+                    table_stats.push(TableDumpStat {
+                        database: None,
+                        table: tbl,
+                        rows: r_cnt,
+                        raw_bytes: sink.raw_bytes().saturating_sub(before_bytes),
+                    });
                 }
                 Ok(_) => {
                     tables_dumped += 1;
+                    table_stats.push(TableDumpStat {
+                        database: None,
+                        table: tbl,
+                        rows: 0,
+                        raw_bytes: 0,
+                    });
                 }
                 Err(e) => return Err(format!("SELECT from '{tbl}' failed: {e}")),
             }
         }
-        writeln!(out, "COMMIT;").unwrap();
+        sink.write_str("COMMIT;\n")?;
     } else {
-        tables_dumped = catalog
-            .tables
-            .iter()
-            .filter(|(n, _)| filter.is_empty() || filter.contains(n))
-            .count();
+        for (tbl, _) in &catalog.tables {
+            if opts.allows_table(tbl) {
+                tables_dumped += 1;
+                table_stats.push(TableDumpStat {
+                    database: None,
+                    table: tbl.clone(),
+                    rows: 0,
+                    raw_bytes: 0,
+                });
+            }
+        }
     }
 
-    if !data_only && filter.is_empty() {
-        for ddl in catalog
-            .indexes
-            .iter()
-            .chain(catalog.views.iter())
-            .chain(catalog.triggers.iter())
-        {
-            emit_ddl_stmt(out, ddl);
-        }
+    if !opts.data_only {
+        emit_secondary_objects(sink, &catalog, opts)?;
     }
     Ok((tables_dumped, rows_dumped))
 }
 
-fn dump_remote(
+fn dump_remote_into(
     conn: &RemoteConnArgs,
-    schema_only: bool,
-    data_only: bool,
-    filter: &HashSet<String>,
-    batch_size: usize,
-    out: &mut Vec<u8>,
+    opts: &DumpOptions,
+    sink: &mut DumpSink,
+    table_stats: &mut Vec<TableDumpStat>,
 ) -> Result<(usize, u64), String> {
     let mut client = conn.connect()?;
     let all_tables = client
@@ -413,27 +1153,36 @@ fn dump_remote(
     };
     let catalog = parse_catalog_entries(catalog_entries);
 
+    let db_name = conn.database.clone();
     let label = format!(
         "{}:{}/{}",
         conn.host,
         conn.port,
-        conn.database.as_deref().unwrap_or("")
+        db_name.as_deref().unwrap_or("")
     );
-    write_dump_header(out, &label);
+    write_dump_header(sink, &label)?;
 
-    if !data_only {
+    if !opts.data_only {
         for (tbl, ddl) in &catalog.tables {
-            if !filter.is_empty() && !filter.contains(tbl) {
+            if !opts.allows_table(tbl) {
                 continue;
             }
-            emit_ddl_stmt(out, ddl);
+            if opts.drop_table {
+                sink.write_str(&format!("DROP TABLE IF EXISTS {};\n", quote_ident(tbl)))?;
+            }
+            let stmt = if opts.if_not_exists {
+                rewrite_create_table_if_not_exists(ddl)
+            } else {
+                ddl.clone()
+            };
+            emit_ddl_stmt(sink, &stmt)?;
         }
     }
 
     let mut tables_dumped = 0usize;
     let mut rows_dumped = 0u64;
 
-    if !schema_only {
+    if !opts.schema_only {
         let target_tables: Vec<String> = if !catalog.tables.is_empty() {
             catalog.tables.iter().map(|(n, _)| n.clone()).collect()
         } else {
@@ -443,69 +1192,113 @@ fn dump_remote(
                 .collect()
         };
 
-        writeln!(out, "\nBEGIN;").unwrap();
+        sink.write_str("\nBEGIN;\n")?;
         for tbl in target_tables {
-            if !filter.is_empty() && !filter.contains(&tbl) {
+            if !opts.allows_table(&tbl) {
                 continue;
             }
-            let sql = format!("SELECT * FROM {};", quote_ident(&tbl));
+            let before_bytes = sink.raw_bytes();
+            let sql = match opts.where_clause.as_deref() {
+                Some(w) => format!("SELECT * FROM {} WHERE {w};", quote_ident(&tbl)),
+                None => format!("SELECT * FROM {};", quote_ident(&tbl)),
+            };
             let res = client
                 .query_sql(&sql, &[])
                 .map_err(|e| format!("remote SELECT on '{tbl}' failed: {e}"))?;
             let cols: Vec<String> = res.columns.to_vec();
             let raw_rows: Vec<Vec<Value>> = res.into_iter().map(|r| r.into_values()).collect();
             tables_dumped += 1;
-            rows_dumped += raw_rows.len() as u64;
-            emit_insert_batches(out, &tbl, &cols, &raw_rows, batch_size);
+            let r_cnt = raw_rows.len() as u64;
+            rows_dumped += r_cnt;
+            emit_insert_batches(sink, &tbl, &cols, &raw_rows, opts.batch_size)?;
+            table_stats.push(TableDumpStat {
+                database: db_name.clone(),
+                table: tbl,
+                rows: r_cnt,
+                raw_bytes: sink.raw_bytes().saturating_sub(before_bytes),
+            });
         }
-        writeln!(out, "COMMIT;").unwrap();
+        sink.write_str("COMMIT;\n")?;
     } else {
-        tables_dumped = catalog
-            .tables
-            .iter()
-            .filter(|(n, _)| filter.is_empty() || filter.contains(n))
-            .count();
+        for (tbl, _) in &catalog.tables {
+            if opts.allows_table(tbl) {
+                tables_dumped += 1;
+                table_stats.push(TableDumpStat {
+                    database: db_name.clone(),
+                    table: tbl.clone(),
+                    rows: 0,
+                    raw_bytes: 0,
+                });
+            }
+        }
     }
 
-    if !data_only && filter.is_empty() {
-        for ddl in catalog
-            .indexes
-            .iter()
-            .chain(catalog.views.iter())
-            .chain(catalog.triggers.iter())
-        {
-            emit_ddl_stmt(out, ddl);
-        }
+    if !opts.data_only {
+        emit_secondary_objects(sink, &catalog, opts)?;
     }
     Ok((tables_dumped, rows_dumped))
 }
 
-fn write_dump_header(out: &mut Vec<u8>, source: &str) {
-    writeln!(out, "-- DinkyDB {} SQL Dump", env!("CARGO_PKG_VERSION")).unwrap();
-    writeln!(out, "-- Source: {source}\n").unwrap();
+fn emit_secondary_objects(
+    sink: &mut DumpSink,
+    catalog: &CatalogDdl,
+    opts: &DumpOptions,
+) -> Result<(), String> {
+    let unfiltered = opts.include_tables.is_empty() && opts.exclude_tables.is_empty();
+    for (owner, ddl) in &catalog.indexes {
+        let include = match owner {
+            Some(tbl) => opts.allows_table(tbl),
+            None => unfiltered,
+        };
+        if include {
+            emit_ddl_stmt(sink, ddl)?;
+        }
+    }
+    if unfiltered {
+        for ddl in &catalog.views {
+            emit_ddl_stmt(sink, ddl)?;
+        }
+    }
+    for (owner, ddl) in &catalog.triggers {
+        let include = match owner {
+            Some(tbl) => opts.allows_table(tbl),
+            None => unfiltered,
+        };
+        if include {
+            emit_ddl_stmt(sink, ddl)?;
+        }
+    }
+    Ok(())
 }
 
-fn emit_ddl_stmt(out: &mut Vec<u8>, ddl: &str) {
+fn write_dump_header(sink: &mut DumpSink, source: &str) -> Result<(), String> {
+    sink.write_str(&format!(
+        "-- DinkyDB {} SQL Dump\n-- Source: {source}\n\n",
+        env!("CARGO_PKG_VERSION")
+    ))
+}
+
+fn emit_ddl_stmt(sink: &mut DumpSink, ddl: &str) -> Result<(), String> {
     let trimmed = ddl.trim();
     if trimmed.is_empty() {
-        return;
+        return Ok(());
     }
-    out.extend_from_slice(trimmed.as_bytes());
+    sink.write_str(trimmed)?;
     if !trimmed.ends_with(';') {
-        out.push(b';');
+        sink.write_bytes(b";")?;
     }
-    out.push(b'\n');
+    sink.write_bytes(b"\n")
 }
 
-fn emit_insert_batches(
-    out: &mut Vec<u8>,
+pub(crate) fn emit_insert_batches(
+    sink: &mut DumpSink,
     table: &str,
     columns: &[String],
     rows: &[Vec<Value>],
     batch_size: usize,
-) {
+) -> Result<(), String> {
     if rows.is_empty() || columns.is_empty() {
-        return;
+        return Ok(());
     }
     let col_list = columns
         .iter()
@@ -513,23 +1306,27 @@ fn emit_insert_batches(
         .collect::<Vec<_>>()
         .join(", ");
     let q_tbl = quote_ident(table);
+    let mut chunk_buf = Vec::<u8>::with_capacity(batch_size * 64);
     for chunk in rows.chunks(batch_size) {
-        writeln!(out, "INSERT INTO {q_tbl} ({col_list}) VALUES").unwrap();
+        chunk_buf.clear();
+        let _ = writeln!(chunk_buf, "INSERT INTO {q_tbl} ({col_list}) VALUES");
         for (idx, row) in chunk.iter().enumerate() {
-            out.extend_from_slice(b"  (");
+            chunk_buf.extend_from_slice(b"  (");
             for (ci, val) in row.iter().enumerate() {
                 if ci > 0 {
-                    out.extend_from_slice(b", ");
+                    chunk_buf.extend_from_slice(b", ");
                 }
-                format_sql_literal(out, val);
+                format_sql_literal(&mut chunk_buf, val);
             }
             if idx + 1 == chunk.len() {
-                out.extend_from_slice(b");\n");
+                chunk_buf.extend_from_slice(b");\n");
             } else {
-                out.extend_from_slice(b"),\n");
+                chunk_buf.extend_from_slice(b"),\n");
             }
         }
+        sink.write_bytes(&chunk_buf)?;
     }
+    Ok(())
 }
 
 pub fn quote_ident(name: &str) -> String {
@@ -541,10 +1338,12 @@ pub fn format_sql_literal(out: &mut Vec<u8>, val: &Value) {
         Value::Null => out.extend_from_slice(b"NULL"),
         Value::Bool(true) => out.extend_from_slice(b"TRUE"),
         Value::Bool(false) => out.extend_from_slice(b"FALSE"),
-        Value::Int(i) => write!(out, "{i}").unwrap(),
+        Value::Int(i) => {
+            let _ = write!(out, "{i}");
+        }
         Value::Float(f) => {
             if f.is_finite() {
-                write!(out, "{f}").unwrap();
+                let _ = write!(out, "{f}");
             } else {
                 out.extend_from_slice(b"NULL");
             }
@@ -563,7 +1362,7 @@ pub fn format_sql_literal(out: &mut Vec<u8>, val: &Value) {
     }
 }
 
-fn write_sql_string(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn write_sql_string(out: &mut Vec<u8>, s: &str) {
     out.push(b'\'');
     for ch in s.chars() {
         if ch == '\'' {
@@ -577,7 +1376,7 @@ fn write_sql_string(out: &mut Vec<u8>, s: &str) {
 }
 
 // ============================================================================
-// 2. `dinky restore` — Replay SQL dumps or bulk-load CSV / TSV / NDJSON
+// 2. `dinky restore` / `dinkyrestore` — Replay SQL or Bulk-Load CSV/TSV/NDJSON
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,8 +1387,31 @@ enum RestoreFormat {
     Ndjson,
 }
 
+impl RestoreFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sql => "sql",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Ndjson => "ndjson",
+        }
+    }
+}
+
 pub fn run_restore(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky restore (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW> | --password-file <PATH>] [--format sql|csv|tsv|ndjson] [--table <NAME>] [--no-header] [--batch-size <N>] <in_file | ->";
+    let usage = "usage: dinky restore (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW> | --password-file <PATH>] [--format sql|csv|tsv|ndjson] [--table <NAME>] [--no-header] [--batch-size <N>] [--json | --ai] <in_file | ->";
+    let wants_ai = args.iter().any(|a| a == "--ai");
+
+    let fail = |msg: &str, hint: Option<&str>| -> ExitCode {
+        if wants_ai {
+            ai::print_err(msg, hint);
+        } else if let Some(h) = hint {
+            eprintln!("error: {msg}\n{h}");
+        } else {
+            eprintln!("error: {msg}");
+        }
+        ExitCode::FAILURE
+    };
 
     let mut positionals: Vec<String> = Vec::new();
     let mut remote = RemoteConnArgs::default();
@@ -598,14 +1420,15 @@ pub fn run_restore(args: &[String]) -> ExitCode {
     let mut table_name: Option<String> = None;
     let mut has_header = true;
     let mut batch_size: usize = 250;
+    let mut json_out = false;
+    let mut ai_out = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--host" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --host requires a value");
-                    return ExitCode::FAILURE;
+                    return fail("--host requires a value", None);
                 };
                 remote.host = v.clone();
                 is_remote = true;
@@ -613,12 +1436,10 @@ pub fn run_restore(args: &[String]) -> ExitCode {
             }
             "-P" | "--port" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --port requires a value");
-                    return ExitCode::FAILURE;
+                    return fail("--port requires a value", None);
                 };
                 let Ok(p) = v.parse::<u16>() else {
-                    eprintln!("error: invalid port '{v}'");
-                    return ExitCode::FAILURE;
+                    return fail(&format!("invalid port '{v}'"), None);
                 };
                 remote.port = p;
                 is_remote = true;
@@ -626,8 +1447,7 @@ pub fn run_restore(args: &[String]) -> ExitCode {
             }
             "-S" | "--socket" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --socket requires a path");
-                    return ExitCode::FAILURE;
+                    return fail("--socket requires a path", None);
                 };
                 remote.socket = Some(PathBuf::from(v));
                 is_remote = true;
@@ -635,8 +1455,7 @@ pub fn run_restore(args: &[String]) -> ExitCode {
             }
             "-D" | "--database" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --database requires a name");
-                    return ExitCode::FAILURE;
+                    return fail("--database requires a name", None);
                 };
                 remote.database = Some(v.clone());
                 is_remote = true;
@@ -644,47 +1463,37 @@ pub fn run_restore(args: &[String]) -> ExitCode {
             }
             "-p" | "--password" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --password requires a value");
-                    return ExitCode::FAILURE;
+                    return fail("--password requires a value", None);
                 };
                 remote.password = Some(v.clone());
                 i += 2;
             }
             "--password-file" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --password-file requires a path");
-                    return ExitCode::FAILURE;
+                    return fail("--password-file requires a path", None);
                 };
                 match read_password_file(Path::new(v)) {
                     Ok(pw) => remote.password = Some(pw),
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
-                    }
+                    Err(e) => return fail(&e, None),
                 }
                 i += 2;
             }
             "--format" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --format requires sql|csv|tsv|ndjson");
-                    return ExitCode::FAILURE;
+                    return fail("--format requires sql|csv|tsv|ndjson", None);
                 };
                 format = match v.to_ascii_lowercase().as_str() {
                     "sql" => Some(RestoreFormat::Sql),
                     "csv" => Some(RestoreFormat::Csv),
                     "tsv" => Some(RestoreFormat::Tsv),
                     "ndjson" | "jsonl" => Some(RestoreFormat::Ndjson),
-                    other => {
-                        eprintln!("error: unknown restore format '{other}'");
-                        return ExitCode::FAILURE;
-                    }
+                    other => return fail(&format!("unknown restore format '{other}'"), None),
                 };
                 i += 2;
             }
             "-t" | "--table" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --table requires a table name");
-                    return ExitCode::FAILURE;
+                    return fail("--table requires a table name", None);
                 };
                 table_name = Some(v.clone());
                 i += 2;
@@ -695,14 +1504,26 @@ pub fn run_restore(args: &[String]) -> ExitCode {
             }
             "--batch-size" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --batch-size requires an integer");
-                    return ExitCode::FAILURE;
+                    return fail("--batch-size requires an integer", None);
                 };
                 let Ok(n) = v.parse::<usize>() else {
-                    eprintln!("error: invalid --batch-size '{v}'");
-                    return ExitCode::FAILURE;
+                    return fail(&format!("invalid --batch-size '{v}'"), None);
                 };
                 batch_size = n.max(1);
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                if let Err(msg) = ai::parse_top_arg(args.get(i + 1)) {
+                    return fail(&msg, None);
+                }
                 i += 2;
             }
             "--help" => {
@@ -716,20 +1537,21 @@ pub fn run_restore(args: &[String]) -> ExitCode {
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let (target, input_arg) = if is_remote {
         if remote.database.is_none() {
-            eprintln!("error: remote restore requires -D <database>");
-            return ExitCode::FAILURE;
+            return fail("remote restore requires -D <database>", Some(usage));
         }
         let Some(inp) = positionals.first() else {
-            eprintln!("{usage}");
-            return ExitCode::FAILURE;
+            return fail("missing <in_file | ->", Some(usage));
         };
         (Target::Remote(remote), inp.clone())
     } else {
         if positionals.len() < 2 {
-            eprintln!("{usage}");
-            return ExitCode::FAILURE;
+            return fail("missing <path.dinky> or <in_file | ->", Some(usage));
         }
         (
             Target::Local(PathBuf::from(&positionals[0])),
@@ -740,41 +1562,32 @@ pub fn run_restore(args: &[String]) -> ExitCode {
     let fmt = format.unwrap_or_else(|| infer_format(&input_arg));
     let raw_text = match read_input_text(&input_arg) {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("restore error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return fail(&format!("restore error: {e}"), None),
     };
 
     let t0 = Instant::now();
     let mut exec_fn = match build_sql_executor(target) {
         Ok(f) => f,
-        Err(e) => {
-            eprintln!("restore error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return fail(&format!("restore error: {e}"), None),
     };
 
     let res = match fmt {
         RestoreFormat::Sql => replay_sql_script(&raw_text, &mut *exec_fn),
         RestoreFormat::Csv => {
             let Some(tbl) = table_name.as_deref() else {
-                eprintln!("error: CSV restore requires --table <name>");
-                return ExitCode::FAILURE;
+                return fail("CSV restore requires --table <name>", None);
             };
             import_delimited(&raw_text, tbl, b',', has_header, batch_size, &mut *exec_fn)
         }
         RestoreFormat::Tsv => {
             let Some(tbl) = table_name.as_deref() else {
-                eprintln!("error: TSV restore requires --table <name>");
-                return ExitCode::FAILURE;
+                return fail("TSV restore requires --table <name>", None);
             };
             import_delimited(&raw_text, tbl, b'\t', has_header, batch_size, &mut *exec_fn)
         }
         RestoreFormat::Ndjson => {
             let Some(tbl) = table_name.as_deref() else {
-                eprintln!("error: NDJSON restore requires --table <name>");
-                return ExitCode::FAILURE;
+                return fail("NDJSON restore requires --table <name>", None);
             };
             import_ndjson(&raw_text, tbl, batch_size, &mut *exec_fn)
         }
@@ -783,21 +1596,50 @@ pub fn run_restore(args: &[String]) -> ExitCode {
     match res {
         Ok((stmts, rows)) => {
             let secs = t0.elapsed().as_secs_f64();
+            let ms = secs * 1000.0;
             let rps = if secs > 0.0 && rows > 0 {
-                format!(", {:.0} rows/s", rows as f64 / secs)
+                (rows as f64 / secs).round() as u64
             } else {
-                String::new()
+                0
             };
-            println!(
-                "restore complete: {stmts} statement(s), {rows} row(s) in {:.2} ms{rps}",
-                secs * 1000.0
-            );
+            if ai_out {
+                println!(
+                    "@dinky cmd=restore ok=true format={} input={} table={} stmts={} rows={} rows_per_sec={} ms={}",
+                    fmt.as_str(),
+                    ai::sanitize_ai_path_scalar(&input_arg, ai::DEFAULT_AI_PATH_CAP),
+                    ai::sanitize_ai_scalar(table_name.as_deref().unwrap_or(""), 64),
+                    stmts,
+                    rows,
+                    rps,
+                    ai::format_f64_2(ms)
+                );
+            } else if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "format": fmt.as_str(),
+                        "input": input_arg,
+                        "table": table_name,
+                        "statements": stmts,
+                        "rows": rows,
+                        "rows_per_sec": rps,
+                        "elapsed_ms": ms,
+                    })
+                );
+            } else {
+                let rps_str = if rps > 0 {
+                    format!(", {rps} rows/s")
+                } else {
+                    String::new()
+                };
+                println!(
+                    "restore complete: {stmts} statement(s), {rows} row(s) in {ms:.2} ms{rps_str}"
+                );
+            }
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("restore error: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => fail(&format!("restore error: {e}"), None),
     }
 }
 
@@ -979,7 +1821,7 @@ fn flush_string_batch(
     exec: &mut dyn FnMut(&str) -> Result<u64, String>,
 ) -> Result<u64, String> {
     let mut sql = Vec::with_capacity(batch.len() * 64);
-    write!(sql, "INSERT INTO {q_tbl}{col_clause} VALUES ").unwrap();
+    let _ = write!(sql, "INSERT INTO {q_tbl}{col_clause} VALUES ");
     for (ri, fields) in batch.iter().enumerate() {
         if ri > 0 {
             sql.extend_from_slice(b", ");
@@ -1074,7 +1916,7 @@ fn flush_json_batch(
         .collect::<Vec<_>>()
         .join(", ");
     let mut sql = Vec::with_capacity(batch.len() * 64);
-    write!(sql, "INSERT INTO {q_tbl} ({col_list}) VALUES ").unwrap();
+    let _ = write!(sql, "INSERT INTO {q_tbl} ({col_list}) VALUES ");
     for (ri, row) in batch.iter().enumerate() {
         if ri > 0 {
             sql.extend_from_slice(b", ");
@@ -1143,17 +1985,6 @@ pub fn parse_csv_line(line: &str, delim: u8) -> Vec<String> {
     out
 }
 
-fn compress_with_sqwsh(enc: HttpEncoding, raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut encoder =
-        HttpEncoder::new(enc, HttpCompressionPreset::Balanced).map_err(|e| e.to_string())?;
-    let mut out = BytesMut::with_capacity(raw.len() / 2 + 64);
-    encoder
-        .push_chunk(raw, &mut out)
-        .map_err(|e| e.to_string())?;
-    encoder.finish(&mut out).map_err(|e| e.to_string())?;
-    Ok(out.to_vec())
-}
-
 fn decompress_with_sqwsh(enc: HttpEncoding, raw: &[u8]) -> Result<Vec<u8>, String> {
     let limits = HttpDecodeLimits {
         max_output_bytes: 2 * 1024 * 1024 * 1024,
@@ -1192,6 +2023,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.dinky");
         let dst = dir.join("dst.dinky");
+        let zst_dump = dir.join("dump.sql.zst");
 
         {
             let db =
@@ -1199,32 +2031,76 @@ mod tests {
             let qe = db.query_engine();
             qe.execute_sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT, score DOUBLE);")
                 .unwrap();
+            qe.execute_sql("CREATE INDEX idx_users_name ON users (name);")
+                .unwrap();
+            qe.execute_sql("CREATE TABLE logs (id INT PRIMARY KEY, msg TEXT);")
+                .unwrap();
             qe.execute_sql(
                 "INSERT INTO users VALUES (1, 'Alice O''Brien', 99.5), (2, 'Bob', 87.0);",
             )
             .unwrap();
+            qe.execute_sql("INSERT INTO logs VALUES (10, 'skip me');")
+                .unwrap();
             db.checkpoint().unwrap();
         }
 
-        let mut sql_bytes = Vec::new();
-        let (t_cnt, r_cnt) =
-            dump_local(&src, false, false, &HashSet::new(), 100, &mut sql_bytes).unwrap();
-        assert_eq!(t_cnt, 1);
-        assert_eq!(r_cnt, 2);
-        let script = String::from_utf8(sql_bytes).unwrap();
-        assert!(script.contains("CREATE TABLE users"));
-        assert!(script.contains("'Alice O''Brien'"));
+        // Streaming zstd dump with --table users + --drop-table + --if-not-exists + --where
+        let code = run_dump(&[
+            src.display().to_string(),
+            "--table".to_string(),
+            "users".to_string(),
+            "--drop-table".to_string(),
+            "--if-not-exists".to_string(),
+            "--where".to_string(),
+            "id >= 1".to_string(),
+            "-o".to_string(),
+            zst_dump.display().to_string(),
+            "--ai".to_string(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(zst_dump.is_file());
 
-        // Replay dump into fresh destination DB.
+        // Decompress and verify single-table index preservation, drop-table, and if-not-exists.
+        let script = read_input_text(&zst_dump.display().to_string()).unwrap();
+        assert!(script.contains("DROP TABLE IF EXISTS \"users\";"));
+        assert!(script.contains("CREATE TABLE IF NOT EXISTS users"));
+        assert!(script.contains("CREATE INDEX idx_users_name ON users"));
+        assert!(script.contains("'Alice O''Brien'"));
+        assert!(!script.contains("skip me"));
+
+        // Replay compressed dump via `run_restore --ai` into fresh destination DB.
+        assert_eq!(
+            run_restore(&[
+                dst.display().to_string(),
+                zst_dump.display().to_string(),
+                "--ai".to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+
+        // Append CSV row via helper.
         {
             let mut exec = build_sql_executor(Target::Local(dst.clone())).unwrap();
-            let (stmts, _) = replay_sql_script(&script, &mut *exec).unwrap();
-            assert!(stmts >= 3);
-            // Also test CSV append load.
             let csv = "id,name,score\n3,\"Charlie, Jr.\",91.25\n";
             let (_, loaded) = import_delimited(csv, "users", b',', true, 10, &mut *exec).unwrap();
             assert_eq!(loaded, 1);
         }
+
+        // Verify dry-run + --exclude-table + --ai succeeds without writing a file.
+        let dry_code = run_dump(&[
+            src.display().to_string(),
+            "--exclude-table".to_string(),
+            "logs".to_string(),
+            "--dry-run".to_string(),
+            "--ai".to_string(),
+        ]);
+        assert_eq!(dry_code, ExitCode::SUCCESS);
+
+        // Reject --ai without -o or --dry-run.
+        assert_eq!(
+            run_dump(&[src.display().to_string(), "--ai".to_string()]),
+            ExitCode::FAILURE
+        );
 
         let restored =
             Database::open_read_only(&dst, DinkyConfig::for_profile(NamedProfile::EdgeFlash))
@@ -1236,5 +2112,19 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_on_table_name_handles_index_and_trigger_ddl() {
+        assert_eq!(
+            extract_on_table_name("CREATE UNIQUE INDEX idx_u ON \"users\" (email)"),
+            Some("users".to_string())
+        );
+        assert_eq!(
+            extract_on_table_name(
+                "CREATE TRIGGER trg_a AFTER INSERT ON orders BEGIN SELECT 1; END"
+            ),
+            Some("orders".to_string())
+        );
     }
 }

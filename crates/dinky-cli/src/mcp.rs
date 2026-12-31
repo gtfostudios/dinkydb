@@ -457,7 +457,7 @@ fn call_config_validate(args: &serde_json::Map<String, Value>) -> Value {
 }
 
 /// Scans raw TOML lines plus resolved `DinkyConfig` fields for static operational warnings.
-fn collect_config_warnings(raw_toml: &str, cfg: &DinkyConfig) -> Vec<String> {
+pub(crate) fn collect_config_warnings(raw_toml: &str, cfg: &DinkyConfig) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut section = String::new();
     let mut saw_hot_tier = false;

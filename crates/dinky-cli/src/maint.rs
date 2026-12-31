@@ -25,18 +25,30 @@ use crate::ops::{check_database_file, encode_hex, read_password_file, sibling_wa
 // ============================================================================
 
 pub fn run_vacuum(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky vacuum <path.dinky> [--into <dst.dinky>] [--json]";
+    let usage = "usage: dinky vacuum <path.dinky> [--into <dst.dinky>] [--json | --ai]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
+    let fail = |msg: &str, hint: Option<&str>| -> ExitCode {
+        if wants_ai {
+            ai::print_err(msg, hint);
+        } else if let Some(h) = hint {
+            eprintln!("error: {msg}\n{h}");
+        } else {
+            eprintln!("error: {msg}");
+        }
+        ExitCode::FAILURE
+    };
+
     let mut src: Option<PathBuf> = None;
     let mut into: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut ai_out = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--into" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --into requires a destination path");
-                    return ExitCode::FAILURE;
+                    return fail("--into requires a destination path", None);
                 };
                 into = Some(PathBuf::from(v));
                 i += 2;
@@ -44,6 +56,16 @@ pub fn run_vacuum(args: &[String]) -> ExitCode {
             "--json" => {
                 json_out = true;
                 i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
+            "--top" => {
+                if let Err(msg) = ai::parse_top_arg(args.get(i + 1)) {
+                    return fail(&msg, None);
+                }
+                i += 2;
             }
             "-h" | "--help" => {
                 println!("{usage}");
@@ -54,15 +76,17 @@ pub fn run_vacuum(args: &[String]) -> ExitCode {
                 i += 1;
             }
             other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
-                return ExitCode::FAILURE;
+                return fail(&format!("unexpected argument '{other}'"), Some(usage));
             }
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let Some(db_path) = src else {
-        eprintln!("{usage}");
-        return ExitCode::FAILURE;
+        return fail("missing <path.dinky>", Some(usage));
     };
 
     let t0 = Instant::now();
@@ -70,8 +94,7 @@ pub fn run_vacuum(args: &[String]) -> ExitCode {
     let db = match Database::open(&db_path, DinkyConfig::for_profile(NamedProfile::HtapFast)) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("vacuum error: {e}");
-            return ExitCode::FAILURE;
+            return fail(&format!("vacuum error: {e}"), None);
         }
     };
 
@@ -80,12 +103,23 @@ pub fn run_vacuum(args: &[String]) -> ExitCode {
         let sql = format!("VACUUM INTO '{escaped}';");
         let qe = db.query_engine();
         if let Err(e) = qe.execute_sql(&sql) {
-            eprintln!("vacuum into error: {e}");
-            return ExitCode::FAILURE;
+            return fail(&format!("vacuum into error: {e}"), None);
         }
         let after_bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if json_out {
+        if ai_out {
+            println!(
+                "@dinky cmd=vacuum ok=true mode=into src={} dst={} src_kib={} dst_kib={} ms={}",
+                ai::sanitize_ai_path_scalar(
+                    &db_path.display().to_string(),
+                    ai::DEFAULT_AI_PATH_CAP
+                ),
+                ai::sanitize_ai_path_scalar(&dst.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                ai::format_kib_1(before_bytes),
+                ai::format_kib_1(after_bytes),
+                ai::format_f64_2(ms)
+            );
+        } else if json_out {
             println!(
                 "{}",
                 serde_json::json!({
@@ -112,7 +146,16 @@ pub fn run_vacuum(args: &[String]) -> ExitCode {
             let after_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(new_bytes);
             let saved_bytes = old_bytes.saturating_sub(after_bytes);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if json_out {
+            if ai_out {
+                println!(
+                    "@dinky cmd=vacuum ok=true mode=in-place file={} before_kib={} after_kib={} saved_kib={} ms={}",
+                    ai::sanitize_ai_path_scalar(&db_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                    ai::format_kib_1(old_bytes),
+                    ai::format_kib_1(after_bytes),
+                    ai::format_kib_1(saved_bytes),
+                    ai::format_f64_2(ms)
+                );
+            } else if json_out {
                 println!(
                     "{}",
                     serde_json::json!({
@@ -131,10 +174,7 @@ pub fn run_vacuum(args: &[String]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("vacuum error: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => fail(&format!("vacuum error: {e}"), None),
     }
 }
 
@@ -521,9 +561,14 @@ pub fn run_inspect(args: &[String]) -> ExitCode {
 // ============================================================================
 
 pub fn run_kms(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky kms <tpm-status [--device <PATH>] | status <path.dinky> | init <path.dinky> [--key-file <PATH> | --tpm2] [--pcr 0,2,7] [--recovery-passphrase-file <PATH>] | rekey <path.dinky> --old-key-file <PATH> --new-key-file <PATH> [--page-size <N>]> [--json]";
+    let usage = "usage: dinky kms <tpm-status [--device <PATH>] | status <path.dinky> | init <path.dinky> [--key-file <PATH> | --tpm2] [--pcr 0,2,7] [--recovery-passphrase-file <PATH>] | rekey <path.dinky> --old-key-file <PATH> --new-key-file <PATH> [--page-size <N>]> [--json | --ai]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let Some(sub) = args.first().map(String::as_str) else {
-        eprintln!("{usage}");
+        if wants_ai {
+            ai::print_err("missing kms subcommand", Some(usage));
+        } else {
+            eprintln!("{usage}");
+        }
         return ExitCode::FAILURE;
     };
     match sub {
@@ -536,21 +581,31 @@ pub fn run_kms(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         other => {
-            eprintln!("error: unknown kms subcommand '{other}'\n{usage}");
+            if wants_ai {
+                ai::print_err(&format!("unknown kms subcommand '{other}'"), Some(usage));
+            } else {
+                eprintln!("error: unknown kms subcommand '{other}'\n{usage}");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
 fn run_kms_tpm_status(args: &[String]) -> ExitCode {
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let mut device = PathBuf::from(DEFAULT_TPM_DEVICE);
     let mut json_out = false;
+    let mut ai_out = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--device" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --device requires a path");
+                    if wants_ai {
+                        ai::print_err("--device requires a path", None);
+                    } else {
+                        eprintln!("error: --device requires a path");
+                    }
                     return ExitCode::FAILURE;
                 };
                 device = PathBuf::from(v);
@@ -560,14 +615,30 @@ fn run_kms_tpm_status(args: &[String]) -> ExitCode {
                 json_out = true;
                 i += 1;
             }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
+            }
             other => {
-                eprintln!("error: unexpected argument '{other}'");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), None);
+                } else {
+                    eprintln!("error: unexpected argument '{other}'");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
     let available = LinuxTpm2Transport::check_available(&device);
-    if json_out {
+    if ai_out {
+        println!(
+            "@dinky cmd=kms sub=tpm-status device={} available={available}",
+            ai::sanitize_ai_path_scalar(&device.display().to_string(), ai::DEFAULT_AI_PATH_CAP)
+        );
+    } else if json_out {
         println!(
             "{}",
             serde_json::json!({ "device": device, "available": available })
@@ -591,25 +662,49 @@ fn run_kms_tpm_status(args: &[String]) -> ExitCode {
 }
 
 fn run_kms_status(args: &[String]) -> ExitCode {
+    let wants_ai = args.iter().any(|a| a == "--ai");
     let mut db_path: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut ai_out = false;
     for a in args {
         match a.as_str() {
             "--json" => json_out = true,
+            "--ai" => ai_out = true,
             s if !s.starts_with('-') && db_path.is_none() => db_path = Some(PathBuf::from(s)),
             other => {
-                eprintln!("error: unexpected argument '{other}'");
+                if wants_ai {
+                    ai::print_err(&format!("unexpected argument '{other}'"), None);
+                } else {
+                    eprintln!("error: unexpected argument '{other}'");
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
     let Some(path) = db_path else {
-        eprintln!("usage: dinky kms status <path.dinky> [--json]");
+        let usage = "usage: dinky kms status <path.dinky> [--json | --ai]";
+        if ai_out {
+            ai::print_err("missing <path.dinky>", Some(usage));
+        } else {
+            eprintln!("{usage}");
+        }
         return ExitCode::FAILURE;
     };
     let env_path = key_envelope_path(&path);
     if !env_path.is_file() {
-        if json_out {
+        if ai_out {
+            println!(
+                "@dinky cmd=kms sub=status file={} encrypted=false envelope={}",
+                ai::sanitize_ai_path_scalar(&path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                ai::sanitize_ai_path_scalar(
+                    &env_path.display().to_string(),
+                    ai::DEFAULT_AI_PATH_CAP
+                )
+            );
+        } else if json_out {
             println!(
                 "{}",
                 serde_json::json!({ "database": path, "envelope_path": env_path, "encrypted": false })
@@ -641,7 +736,15 @@ fn run_kms_status(args: &[String]) -> ExitCode {
             };
             let has_recovery = env.recovery.is_some();
             let id_hex = encode_hex(&env.envelope_id);
-            if json_out {
+            if ai_out {
+                println!(
+                    "@dinky cmd=kms sub=status file={} encrypted=true dkms_v={} id={} primary={} recovery={has_recovery}",
+                    ai::sanitize_ai_path_scalar(&path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                    env.version,
+                    &id_hex[..id_hex.len().min(16)],
+                    ai::sanitize_ai_scalar(&primary_desc, 64),
+                );
+            } else if json_out {
                 println!(
                     "{}",
                     serde_json::json!({
@@ -665,27 +768,44 @@ fn run_kms_status(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("kms status error: {e}");
+            if ai_out {
+                ai::print_err(&format!("kms status error: {e}"), None);
+            } else {
+                eprintln!("kms status error: {e}");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
 fn run_kms_init(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky kms init <path.dinky> [--key-file <PATH> | --tpm2] [--pcr 0,2,7] [--recovery-passphrase-file <PATH>]";
+    let usage = "usage: dinky kms init <path.dinky> [--key-file <PATH> | --tpm2] [--pcr 0,2,7] [--recovery-passphrase-file <PATH>] [--json | --ai]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
+    let fail = |msg: &str, hint: Option<&str>| -> ExitCode {
+        if wants_ai {
+            ai::print_err(msg, hint);
+        } else if let Some(h) = hint {
+            eprintln!("error: {msg}\n{h}");
+        } else {
+            eprintln!("error: {msg}");
+        }
+        ExitCode::FAILURE
+    };
+
     let mut db_path: Option<PathBuf> = None;
     let mut key_file: Option<PathBuf> = None;
     let mut use_tpm2 = false;
     let mut pcrs: Vec<u8> = vec![0, 2, 7];
     let mut recovery_pw_file: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut ai_out = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--key-file" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --key-file requires a path");
-                    return ExitCode::FAILURE;
+                    return fail("--key-file requires a path", None);
                 };
                 key_file = Some(PathBuf::from(v));
                 i += 2;
@@ -696,42 +816,48 @@ fn run_kms_init(args: &[String]) -> ExitCode {
             }
             "--pcr" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --pcr requires comma-separated PCR indices (e.g. 0,2,7)");
-                    return ExitCode::FAILURE;
+                    return fail(
+                        "--pcr requires comma-separated PCR indices (e.g. 0,2,7)",
+                        None,
+                    );
                 };
                 let parsed: Result<Vec<u8>, _> =
                     v.split(',').map(|s| s.trim().parse::<u8>()).collect();
                 match parsed {
                     Ok(list) if !list.is_empty() => pcrs = list,
-                    _ => {
-                        eprintln!("error: invalid --pcr list '{v}'");
-                        return ExitCode::FAILURE;
-                    }
+                    _ => return fail(&format!("invalid --pcr list '{v}'"), None),
                 }
                 i += 2;
             }
             "--recovery-passphrase-file" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --recovery-passphrase-file requires a path");
-                    return ExitCode::FAILURE;
+                    return fail("--recovery-passphrase-file requires a path", None);
                 };
                 recovery_pw_file = Some(PathBuf::from(v));
                 i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
             }
             s if !s.starts_with('-') && db_path.is_none() => {
                 db_path = Some(PathBuf::from(s));
                 i += 1;
             }
-            other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
-                return ExitCode::FAILURE;
-            }
+            other => return fail(&format!("unexpected argument '{other}'"), Some(usage)),
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let Some(path) = db_path else {
-        eprintln!("{usage}");
-        return ExitCode::FAILURE;
+        return fail("missing <path.dinky>", Some(usage));
     };
 
     let mut cfg = DinkyConfig::for_profile(NamedProfile::HtapFast);
@@ -750,10 +876,7 @@ fn run_kms_init(args: &[String]) -> ExitCode {
     let recovery = match recovery_pw_file {
         Some(ref p) => match read_password_file(p) {
             Ok(pw) => Some(pw.into_bytes()),
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
+            Err(e) => return fail(&e, None),
         },
         None => None,
     };
@@ -761,103 +884,159 @@ fn run_kms_init(args: &[String]) -> ExitCode {
     match Database::open_encrypted(&path, cfg, recovery.as_deref()) {
         Ok(db) => {
             let _ = db.checkpoint();
-            println!(
-                "initialized encrypted database {} with DKMS envelope {}",
-                path.display(),
-                key_envelope_path(&path).display()
-            );
+            let env_path = key_envelope_path(&path);
+            if ai_out {
+                println!(
+                    "@dinky cmd=kms sub=init ok=true file={} envelope={} tpm2={use_tpm2} recovery={}",
+                    ai::sanitize_ai_path_scalar(&path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                    ai::sanitize_ai_path_scalar(&env_path.display().to_string(), ai::DEFAULT_AI_PATH_CAP),
+                    recovery.is_some()
+                );
+            } else if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "database": path,
+                        "envelope_path": env_path,
+                        "tpm2": use_tpm2,
+                        "recovery_slot": recovery.is_some(),
+                    })
+                );
+            } else {
+                println!(
+                    "initialized encrypted database {} with DKMS envelope {}",
+                    path.display(),
+                    env_path.display()
+                );
+            }
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("kms init error: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => fail(&format!("kms init error: {e}"), None),
     }
 }
 
 fn run_kms_rekey(args: &[String]) -> ExitCode {
-    let usage = "usage: dinky kms rekey <path.dinky> --old-key-file <PATH> --new-key-file <PATH> [--page-size <N>]";
+    let usage = "usage: dinky kms rekey <path.dinky> --old-key-file <PATH> --new-key-file <PATH> [--page-size <N>] [--json | --ai]";
+    let wants_ai = args.iter().any(|a| a == "--ai");
+    let fail = |msg: &str, hint: Option<&str>| -> ExitCode {
+        if wants_ai {
+            ai::print_err(msg, hint);
+        } else if let Some(h) = hint {
+            eprintln!("error: {msg}\n{h}");
+        } else {
+            eprintln!("error: {msg}");
+        }
+        ExitCode::FAILURE
+    };
+
     let mut db_path: Option<PathBuf> = None;
     let mut old_key_path: Option<PathBuf> = None;
     let mut new_key_path: Option<PathBuf> = None;
     let mut page_size = DEFAULT_PAGE_SIZE;
+    let mut json_out = false;
+    let mut ai_out = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--old-key-file" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --old-key-file requires a path");
-                    return ExitCode::FAILURE;
+                    return fail("--old-key-file requires a path", None);
                 };
                 old_key_path = Some(PathBuf::from(v));
                 i += 2;
             }
             "--new-key-file" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --new-key-file requires a path");
-                    return ExitCode::FAILURE;
+                    return fail("--new-key-file requires a path", None);
                 };
                 new_key_path = Some(PathBuf::from(v));
                 i += 2;
             }
             "--page-size" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --page-size requires bytes (4096 or 16384)");
-                    return ExitCode::FAILURE;
+                    return fail("--page-size requires bytes (4096 or 16384)", None);
                 };
                 let Ok(ps) = v.parse::<usize>() else {
-                    eprintln!("error: invalid --page-size '{v}'");
-                    return ExitCode::FAILURE;
+                    return fail(&format!("invalid --page-size '{v}'"), None);
                 };
                 page_size = ps;
                 i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ai" => {
+                ai_out = true;
+                i += 1;
             }
             s if !s.starts_with('-') && db_path.is_none() => {
                 db_path = Some(PathBuf::from(s));
                 i += 1;
             }
-            other => {
-                eprintln!("error: unexpected argument '{other}'\n{usage}");
-                return ExitCode::FAILURE;
-            }
+            other => return fail(&format!("unexpected argument '{other}'"), Some(usage)),
         }
     }
 
+    if let Err(code) = ai::check_ai_json_conflict(ai_out, json_out) {
+        return code;
+    }
+
     let (Some(path), Some(old_p), Some(new_p)) = (db_path, old_key_path, new_key_path) else {
-        eprintln!("{usage}");
-        return ExitCode::FAILURE;
+        return fail(
+            "missing <path.dinky>, --old-key-file, or --new-key-file",
+            Some(usage),
+        );
     };
 
     let mut old_dek = match load_32_byte_key(&old_p) {
         Ok(k) => k,
-        Err(e) => {
-            eprintln!("rekey error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return fail(&format!("rekey error: {e}"), None),
     };
     let mut new_dek = match load_32_byte_key(&new_p) {
         Ok(k) => k,
         Err(e) => {
             zeroize_key(&mut old_dek);
-            eprintln!("rekey error: {e}");
-            return ExitCode::FAILURE;
+            return fail(&format!("rekey error: {e}"), None);
         }
     };
 
+    let t0 = Instant::now();
     let res = rekey_encrypted_file(&path, page_size, &old_dek, &new_dek);
     zeroize_key(&mut old_dek);
     zeroize_key(&mut new_dek);
 
     match res {
         Ok(pages) => {
-            println!("rekeyed {pages} encrypted page(s) in {}", path.display());
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ai_out {
+                println!(
+                    "@dinky cmd=kms sub=rekey ok=true file={} pages={} ms={}",
+                    ai::sanitize_ai_path_scalar(
+                        &path.display().to_string(),
+                        ai::DEFAULT_AI_PATH_CAP
+                    ),
+                    pages,
+                    ai::format_f64_2(ms)
+                );
+            } else if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "database": path,
+                        "pages_rekeyed": pages,
+                        "elapsed_ms": ms,
+                    })
+                );
+            } else {
+                println!("rekeyed {pages} encrypted page(s) in {}", path.display());
+            }
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("rekey error: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => fail(&format!("rekey error: {e}"), None),
     }
 }
 
@@ -898,7 +1077,8 @@ pub fn run_completions(args: &[String]) -> ExitCode {
         eprintln!("{usage}");
         return ExitCode::FAILURE;
     };
-    let dinky_cmds = "about init inspect check verify exec backup dump restore load admin vacuum analyze kms wal diff branch top bench completions convert serve serve-rpc kb docs mcp";
+    let dinky_cmds = "about init inspect check verify exec explain backup dump restore load export config ready admin vacuum analyze kms wal diff top bench completions convert serve serve-rpc kb docs mcp";
+    let wrapper_cmds = "dinkydump dinkyrestore dinkybackup dinkyexport dinkyadmin dinkycheck dinkytop dinkybench dinkydiff dinkykb dinkyd";
     let client_opts = "-h --host -P --port -S --socket -D --database -p --password --password-file --file -e --execute -f --script --format --ai --top --no-color --no-timing --config -V --version --help";
 
     match shell.to_ascii_lowercase().as_str() {
@@ -912,6 +1092,14 @@ pub fn run_completions(args: &[String]) -> ExitCode {
     COMPREPLY=( $(compgen -f -- "$cur") )
   fi
 }}
+_dinky_wrapper_complete() {{
+  local cur="${{COMP_WORDS[COMP_CWORD]}}"
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=( $(compgen -W "--ai --json --top --help -h --host -P --port -S --socket -D --database -o --output" -- "$cur") )
+  else
+    COMPREPLY=( $(compgen -f -- "$cur") )
+  fi
+}}
 _dinky_client_complete() {{
   local cur="${{COMP_WORDS[COMP_CWORD]}}"
   if [[ "$cur" == -* ]]; then
@@ -921,29 +1109,39 @@ _dinky_client_complete() {{
   fi
 }}
 complete -F _dinky_complete dinky
-complete -F _dinky_client_complete dinky-client"#
+complete -F _dinky_client_complete dinky-client
+complete -F _dinky_wrapper_complete {wrapper_cmds}"#
             );
             ExitCode::SUCCESS
         }
         "zsh" => {
             println!(
-                r#"#compdef dinky dinky-client
+                r#"#compdef dinky dinky-client {wrapper_cmds}
 _dinky() {{
   local -a cmds
   cmds=({dinky_cmds})
   _arguments '1:command:($cmds)' '*:file:_files'
 }}
+_dinky_wrapper() {{
+  _arguments '--ai[Compact agent output]' '--json[JSON output]' '--top[Max AI rows]:n:' '(-o --output)'{{-o,--output}}'[Output path]:file:_files' '*:file:_files'
+}}
 _dinky_client() {{
   _arguments '(-h --host)'{{-h,--host}}'[Server host]:host:' '(-P --port)'{{-P,--port}}'[Server port]:port:' '(-S --socket)'{{-S,--socket}}'[Unix socket]:file:_files' '(-D --database)'{{-D,--database}}'[Database name]:db:' '--file[Local .dinky file]:file:_files' '(-e --execute)'{{-e,--execute}}'[Execute SQL]:sql:' '--format[Output format]:fmt:(box ascii expanded csv tsv json ndjson ai)' '--ai[Compact agent output]' '--top[Max AI rows]:n:' '*:arg:_files'
 }}
 compdef _dinky dinky
-compdef _dinky_client dinky-client"#
+compdef _dinky_client dinky-client
+compdef _dinky_wrapper {wrapper_cmds}"#
             );
             ExitCode::SUCCESS
         }
         "fish" => {
             for cmd in dinky_cmds.split_whitespace() {
                 println!("complete -c dinky -n '__fish_use_subcommand' -a '{cmd}'");
+            }
+            for w in wrapper_cmds.split_whitespace() {
+                println!("complete -c {w} -l ai -d 'Compact agent TSV output'");
+                println!("complete -c {w} -l json -d 'Structured JSON output'");
+                println!("complete -c {w} -l top -d 'Max rows in --ai mode' -r");
             }
             println!("complete -c dinky-client -s h -l host -d 'DinkyDB server host'");
             println!("complete -c dinky-client -s P -l port -d 'DinkyDB RPC port'");
@@ -962,12 +1160,24 @@ compdef _dinky_client dinky-client"#
                 .map(|c| format!("'{c}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let quoted_wrappers = wrapper_cmds
+                .split_whitespace()
+                .map(|c| format!("'{c}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
             println!(
                 r#"Register-ArgumentCompleter -Native -CommandName dinky -ScriptBlock {{
   param($wordToComplete, $commandAst, $cursorPosition)
   @({quoted_cmds}) | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
   }}
+}}
+Register-ArgumentCompleter -Native -CommandName @({quoted_wrappers}) -ScriptBlock {{
+  param($wordToComplete, $commandAst, $cursorPosition)
+  @('--ai','--json','--top','-o','--output','-h','--host','-P','--port','-D','--database','--help') |
+    Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
+      [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }}
 }}
 Register-ArgumentCompleter -Native -CommandName dinky-client -ScriptBlock {{
   param($wordToComplete, $commandAst, $cursorPosition)
