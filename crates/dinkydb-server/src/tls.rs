@@ -181,11 +181,24 @@ fn write_pem_files(
     key_pem: &str,
 ) -> Result<(), ServerError> {
     fs::write(cert_path, cert_pem)?;
-    fs::write(key_path, key_pem)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Create private key atomically with 0o600 permissions (no TOCTOU window under umask).
+        let mut key_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(key_path)?;
+        fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))?;
+        key_file.write_all(key_pem.as_bytes())?;
+        key_file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(key_path, key_pem)?;
     }
     Ok(())
 }

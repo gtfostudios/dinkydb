@@ -101,6 +101,42 @@ fn multi_user_argon2id_rbac_grants_password_rotation_and_sql_persistence() {
         .select_db("secretdb", Some("bootstrap-root-pw"))
         .unwrap();
     assert!(bootstrap2.list_users().is_ok());
+    bootstrap2
+        .exec_sql("CREATE TABLE secrets (id INT PRIMARY KEY, note TEXT)", &[])
+        .unwrap();
+    bootstrap2
+        .exec_sql("INSERT INTO secrets (id, note) VALUES (1, 'top-secret')", &[])
+        .unwrap();
+
+    // Regression: re-authenticating on an existing admin session bound to `secretdb` as a
+    // restricted user (`reader`, granted only `appdb`) must detach `secretdb` immediately.
+    bootstrap2.authenticate("reader", "read-pw-1", None).unwrap();
+    assert!(
+        bootstrap2.query_sql("SELECT * FROM secrets", &[]).is_err(),
+        "re-authenticated restricted principal must not query prior admin DB"
+    );
+    assert!(bootstrap2.select_db("secretdb", None).is_err());
+
+    // Same regression via `SelectDb` with empty `db_name` + `user:password` auth_token.
+    bootstrap2
+        .select_db("secretdb", Some("bootstrap-root-pw"))
+        .unwrap();
+    assert_eq!(
+        bootstrap2
+            .query_sql("SELECT note FROM secrets WHERE id = 1", &[])
+            .unwrap()
+            .rows[0]
+            .get_string(0)
+            .as_deref(),
+        Some("top-secret")
+    );
+    bootstrap2
+        .select_db("", Some("reader:read-pw-1"))
+        .unwrap();
+    assert!(
+        bootstrap2.query_sql("SELECT * FROM secrets", &[]).is_err(),
+        "SelectDb re-auth with empty db_name must detach prior admin DB"
+    );
 
     // Wrong password rejected.
     let mut bad = DinkyClient::connect_tcp(addr).unwrap();
@@ -243,6 +279,17 @@ fn tls13_self_signed_persistence_tofu_pinning_and_pem_reload() {
     let addr = srv.rpc_tcp_addr().unwrap();
     let fp = srv.tls_cert_sha256().expect("tls fingerprint").to_string();
     assert_eq!(fp.len(), 64);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key_mode = fs::metadata(dir.path().join("_dinky_tls_key.pem"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600, "TLS private key must be created 0o600");
+    }
 
     // 1. Pinned fingerprint match succeeds and exposes matching `peer_cert_sha256` & `ServerStatus`.
     let colon_fp = fp

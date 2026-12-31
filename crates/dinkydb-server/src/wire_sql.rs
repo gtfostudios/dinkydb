@@ -1642,6 +1642,23 @@ impl Session {
         flags
     }
 
+    /// Detaches the active database, rolling back any open transaction and clearing cached
+    /// prepared statements so re-authentication can never retain a prior principal's DB handle.
+    fn detach_database(&mut self) {
+        if self.in_tx {
+            if let Some(ref engine) = self.engine {
+                let _ = engine.execute_sql("ROLLBACK");
+            }
+            self.in_tx = false;
+        }
+        self.prepared_stmts.clear();
+        self.last_insert_id = 0;
+        self.affected_rows = 0;
+        self.active_db = None;
+        self.db_entry = None;
+        self.engine = None;
+    }
+
     fn switch_database(&mut self, shared: &ServerShared, raw_name: &str) -> Result<(), WireError> {
         let name = shared.validate_db_name(raw_name)?;
         if !self.principal.can_access_db(&name) {
@@ -1657,18 +1674,10 @@ impl Session {
         // Roll back any open transaction on the previous DB before detaching it so locks/snapshots
         // are released cleanly, and discard previous-DB prepared statements so stale `stmt_id`s
         // cannot leak or execute against the wrong database.
-        if self.in_tx {
-            if let Some(ref engine) = self.engine {
-                let _ = engine.execute_sql("ROLLBACK");
-            }
-            self.in_tx = false;
-        }
+        self.detach_database();
         let entry = shared.open_existing_db(&name)?;
         let engine = entry.db.query_engine();
         engine.set_allow_attach(false);
-        self.prepared_stmts.clear();
-        self.last_insert_id = 0;
-        self.affected_rows = 0;
         self.active_db = Some(name);
         self.db_entry = Some(entry);
         self.engine = Some(engine);
@@ -1679,6 +1688,20 @@ impl Session {
     /// (lazily opening `"default"` if no `USE` was run). Peer DDL mutations propagate
     /// automatically through `Database`'s shared `Arc<SharedCatalog>` with zero disk rescan.
     fn ensure_engine(&mut self, shared: &ServerShared) -> Result<&QueryEngine, WireError> {
+        if let Some(ref cur_db) = self.active_db {
+            if !self.principal.can_access_db(cur_db) {
+                let denied_db = cur_db.clone();
+                self.detach_database();
+                return Err(WireError::new(
+                    1044,
+                    "42000",
+                    format!(
+                        "Access denied for user '{}' to database '{denied_db}'",
+                        self.principal.username
+                    ),
+                ));
+            }
+        }
         if self.db_entry.is_none() {
             if !self.principal.can_access_db(DEFAULT_DB_NAME) {
                 return Err(WireError::new(
@@ -2252,7 +2275,10 @@ fn dispatch_rpc_request(session: &mut Session, shared: &ServerShared, req: Reque
             password,
             db_name,
         } => {
+            // Always detach any previously bound database/tx/prepared state before switching principals.
+            session.detach_database();
             let Some(info) = shared.authenticate_credentials(&username, &password) else {
+                session.username.clear();
                 session.principal = SessionPrincipal::unauthenticated();
                 return Response::Err("[SQLSTATE:28000] Access denied: invalid credentials".into());
             };
@@ -2272,7 +2298,9 @@ fn dispatch_rpc_request(session: &mut Session, shared: &ServerShared, req: Reque
             auth_token,
         } => {
             if !session.principal.authenticated || auth_token.is_some() {
+                session.detach_database();
                 let Some(info) = shared.authenticate_select_db_token(auth_token.as_deref()) else {
+                    session.username.clear();
                     session.principal = SessionPrincipal::unauthenticated();
                     return Response::Err(
                         "[SQLSTATE:28000] Access denied: invalid authentication token".into(),
