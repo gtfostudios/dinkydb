@@ -11,12 +11,12 @@ RuntimeDirectoryMode=0750
 StateDirectory=dinkydb
 StateDirectoryMode=0750
 Environment="MALLOC_ARENA_MAX=4" "MALLOC_TRIM_THRESHOLD_=131072"
-ExecStart=/usr/bin/dinky serve --data-dir /var/lib/dinkydb --socket /run/dinkydb/dinkydb.sock --rpc-tcp 127.0.0.1:3466 --no-legacy-wire --buffer-pool-mib 64 --max-connections 64
+ExecStart=/usr/bin/dinky serve --data-dir /var/lib/dinkydb --socket /run/dinkydb/dinkydb.sock --rpc-tcp 127.0.0.1:3466 --no-legacy-wire --auto-tune server
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
-MemoryHigh=192M
-MemoryMax=256M
+MemoryHigh=512M
+MemoryMax=768M
 OOMScoreAdjust=200
 NoNewPrivileges=true
 ProtectHome=true

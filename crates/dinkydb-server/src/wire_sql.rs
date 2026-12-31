@@ -24,15 +24,17 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dinkydb::{
-    decode_u64_key, format_decimal, format_unix_utc, parse_decimal_str, parse_timestamp_value_secs,
-    rescale_decimal, Database, DinkyConfig, ExecError, ExecResult, FrameBudget, NamedProfile,
-    QueryEngine, Value,
+    compute_autotune_plan, decode_u64_key, format_decimal, format_unix_utc, parse_decimal_str,
+    parse_timestamp_value_secs, probe_current_rss_bytes, rescale_decimal, scan_workload_snapshot,
+    AutoTuneConfig, AutoTuneMode, AutoTuneOverrides, AutoTunePlan, Database, DinkyConfig,
+    ExecError, ExecResult, FrameBudget, HostResources, IoEngineMode, NamedProfile, QueryEngine,
+    Value,
 };
 use dinkydb_sql::{
     BinaryOp, DataType, Expr, FunctionArg, InsertSource, Literal, OrderByExpr, ParamRef, Query,
@@ -73,6 +75,12 @@ pub fn derive_sibling_rpc_socket(sql_socket: &Path) -> PathBuf {
 
 const DEFAULT_SERVER_BUFFER_POOL_MIB: usize = 64;
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
+const DEFAULT_MAX_OPEN_DBS: usize = 64;
+const DEFAULT_MAX_ACTIVE_QUERIES: usize = 16;
+const DEFAULT_QUERY_MEM_POOL_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_WORK_MEM_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_IDLE_IN_TX_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_CHECKPOINT_WAL_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 const CHECKPOINT_WAKE_MAX: Duration = Duration::from_secs(2);
@@ -190,6 +198,22 @@ pub struct SqlServerConfig {
     /// Whether legacy v10 SQL wire listeners (`unix_socket` v10 + `tcp_addr` `:3465`) are enabled.
     /// When `false` (`--no-legacy-wire`), `unix_socket` speaks pure `DNKY` v2 RPC and legacy v10 TCP is omitted.
     pub enable_legacy_sql_wire: bool,
+    /// Optional RAM/CPU/DB-size auto-tuning policy (`AutoTuneMode::Off` preserves manual fields).
+    pub auto_tune: AutoTuneConfig,
+    /// Explicit CLI/caller overrides that take precedence over auto-tuned values.
+    pub auto_tune_overrides: AutoTuneOverrides,
+    /// Maximum simultaneously open `.dinky` handles before LRU idle DB eviction (default `64`).
+    pub max_open_dbs: usize,
+    /// Maximum concurrent active SQL query executions (semaphore decoupled from idle sockets).
+    pub max_active_queries: usize,
+    /// Global query execution memory pool (bytes) divided across concurrent active queries.
+    pub query_mem_pool_bytes: usize,
+    /// Baseline per-query `work_mem_bytes` before dynamic concurrency/pressure scaling.
+    pub work_mem_bytes: usize,
+    /// Close idle non-transaction connections after this duration (`Duration::ZERO` disables).
+    pub idle_connection_timeout: Duration,
+    /// Roll back abandoned idle-in-transaction sessions after this duration (`Duration::ZERO` disables).
+    pub idle_in_tx_timeout: Duration,
 }
 
 impl SqlServerConfig {
@@ -210,6 +234,14 @@ impl SqlServerConfig {
             checkpoint_wal_bytes: DEFAULT_CHECKPOINT_WAL_BYTES,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             enable_legacy_sql_wire: true,
+            auto_tune: AutoTuneConfig::default(),
+            auto_tune_overrides: AutoTuneOverrides::default(),
+            max_open_dbs: DEFAULT_MAX_OPEN_DBS,
+            max_active_queries: DEFAULT_MAX_ACTIVE_QUERIES,
+            query_mem_pool_bytes: DEFAULT_QUERY_MEM_POOL_BYTES,
+            work_mem_bytes: DEFAULT_WORK_MEM_BYTES,
+            idle_connection_timeout: DEFAULT_IDLE_CONNECTION_TIMEOUT,
+            idle_in_tx_timeout: DEFAULT_IDLE_IN_TX_TIMEOUT,
         }
     }
 
@@ -230,6 +262,14 @@ impl SqlServerConfig {
             checkpoint_wal_bytes: DEFAULT_CHECKPOINT_WAL_BYTES,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             enable_legacy_sql_wire: true,
+            auto_tune: AutoTuneConfig::default(),
+            auto_tune_overrides: AutoTuneOverrides::default(),
+            max_open_dbs: DEFAULT_MAX_OPEN_DBS,
+            max_active_queries: DEFAULT_MAX_ACTIVE_QUERIES,
+            query_mem_pool_bytes: DEFAULT_QUERY_MEM_POOL_BYTES,
+            work_mem_bytes: DEFAULT_WORK_MEM_BYTES,
+            idle_connection_timeout: DEFAULT_IDLE_CONNECTION_TIMEOUT,
+            idle_in_tx_timeout: DEFAULT_IDLE_IN_TX_TIMEOUT,
         }
     }
 }
@@ -238,6 +278,7 @@ struct SharedDbEntry {
     db: Arc<Database>,
     last_checkpoint_wal_bytes: AtomicU64,
     dirty_since_ms: AtomicU64,
+    last_used_ms: AtomicU64,
 }
 
 impl SharedDbEntry {
@@ -248,6 +289,52 @@ impl SharedDbEntry {
                 self.dirty_since_ms
                     .compare_exchange(0, stamp, Ordering::AcqRel, Ordering::Acquire);
         }
+    }
+
+    #[inline]
+    fn touch(&self, now_ms: u64) {
+        self.last_used_ms.store(now_ms, Ordering::Relaxed);
+    }
+}
+
+/// Bounded concurrency semaphore for active SQL queries, decoupled from idle client sockets.
+struct QueryGate {
+    max_active: usize,
+    active: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl QueryGate {
+    fn new(max_active: usize) -> Self {
+        Self {
+            max_active: max_active.max(1),
+            active: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> (QueryPermit<'_>, usize) {
+        let mut cur = self.active.lock().unwrap();
+        while *cur >= self.max_active {
+            cur = self.cvar.wait(cur).unwrap();
+        }
+        *cur += 1;
+        let now_active = *cur;
+        drop(cur);
+        (QueryPermit { gate: self }, now_active)
+    }
+}
+
+struct QueryPermit<'a> {
+    gate: &'a QueryGate,
+}
+
+impl Drop for QueryPermit<'_> {
+    fn drop(&mut self) {
+        let mut cur = self.gate.active.lock().unwrap();
+        *cur = cur.saturating_sub(1);
+        drop(cur);
+        self.gate.cvar.notify_one();
     }
 }
 
@@ -273,6 +360,18 @@ struct ServerShared {
     next_conn_id: CachePadded<AtomicU32>,
     active_connections: CachePadded<AtomicUsize>,
     max_connections: usize,
+    max_open_dbs: usize,
+    query_gate: QueryGate,
+    query_mem_pool_bytes: usize,
+    base_work_mem_bytes: usize,
+    idle_connection_timeout: Duration,
+    idle_in_tx_timeout: Duration,
+    dynamic_stabilizer: bool,
+    rss_soft_limit_bytes: u64,
+    rss_hard_limit_bytes: u64,
+    /// 0 = normal, 1 = soft RSS pressure (shrink clean caches, halve work_mem), 2 = hard pressure.
+    rss_pressure_level: CachePadded<AtomicU8>,
+    autotune_plan: Option<AutoTunePlan>,
     total_connections: CachePadded<AtomicU64>,
     rejected_connections: CachePadded<AtomicU64>,
     total_queries: CachePadded<AtomicU64>,
@@ -371,13 +470,32 @@ impl ServerShared {
     }
 
     fn open_or_create_db(&self, validated_lower: &str) -> Result<Arc<SharedDbEntry>, WireError> {
+        let now_ms = self.elapsed_ms();
         if let Some(entry) = self.databases.read().unwrap().get(validated_lower).cloned() {
+            entry.touch(now_ms);
             return Ok(entry);
         }
         let mut guard = self.databases.write().unwrap();
         if let Some(entry) = guard.get(validated_lower).cloned() {
+            entry.touch(now_ms);
             return Ok(entry);
         }
+
+        // Enforce `max_open_dbs` via LRU eviction of idle databases with zero active sessions/snapshots
+        // so opening hundreds of databases stays safely within `RLIMIT_NOFILE`.
+        if self.max_open_dbs > 0 && guard.len() >= self.max_open_dbs {
+            let victim_name = guard
+                .iter()
+                .filter(|(_, e)| Arc::strong_count(e) == 1 && e.db.engine().active_snapshot_count() == 0)
+                .min_by_key(|(_, e)| e.last_used_ms.load(Ordering::Relaxed))
+                .map(|(name, _)| name.clone());
+            if let Some(vname) = victim_name {
+                if let Some(victim) = guard.remove(&vname) {
+                    let _ = victim.db.checkpoint();
+                }
+            }
+        }
+
         let path = self.db_path_for(validated_lower)?;
         let db = Database::open_with_budget(
             &path,
@@ -387,7 +505,7 @@ impl ServerShared {
         .map_err(|e| WireError::new(1105, "HY000", format!("failed to open database: {e}")))?;
         let initial_wal = db.wal_stats().bytes_written;
         let initial_dirty = if db.has_uncheckpointed_data() {
-            self.elapsed_ms()
+            now_ms
         } else {
             0
         };
@@ -395,6 +513,7 @@ impl ServerShared {
             db: Arc::new(db),
             last_checkpoint_wal_bytes: AtomicU64::new(initial_wal),
             dirty_since_ms: AtomicU64::new(initial_dirty),
+            last_used_ms: AtomicU64::new(now_ms),
         });
         guard.insert(validated_lower.to_string(), Arc::clone(&entry));
         Ok(entry)
@@ -497,17 +616,101 @@ impl DinkySqlServer {
         fs::create_dir_all(&config.data_dir)?;
         let data_dir = fs::canonicalize(&config.data_dir)?;
 
-        let total_mib = config.total_buffer_pool_mib.max(1);
-        let page_size = config.db_config.page_size_bytes.max(4096);
-        let budget_bytes = total_mib * 1024 * 1024;
-        // Partition `--buffer-pool-mib` across BOTH raw page frames (5/8) and decoded swizzled
-        // B+Tree nodes (3/8, ~2.5x page expansion) so combined cache heap stays strictly <= total_mib.
-        let raw_pages = ((budget_bytes * 5 / 8) / page_size).max(64);
-        let swizzled_cap = (raw_pages / 8).clamp(32, 320);
-        let frame_budget = FrameBudget::with_limits(raw_pages, swizzled_cap);
+        let effective_autotune = if config.auto_tune.mode != AutoTuneMode::Off {
+            config.auto_tune.clone()
+        } else {
+            config.db_config.auto_tune.clone()
+        };
 
         let mut db_config = config.db_config;
-        let per_db_cap_mib = (total_mib / 2).max(2);
+        let page_size = db_config.page_size_bytes.max(4096);
+
+        let (
+            total_mib,
+            raw_pages,
+            swizzled_cap,
+            per_db_cap_mib,
+            max_connections,
+            max_open_dbs,
+            max_active_queries,
+            query_mem_pool_bytes,
+            base_work_mem_bytes,
+            checkpoint_wal_bytes,
+            checkpoint_interval,
+            idle_connection_timeout,
+            idle_in_tx_timeout,
+            dynamic_stabilizer,
+            rss_soft_limit_bytes,
+            rss_hard_limit_bytes,
+            autotune_plan,
+        ) = if effective_autotune.mode != AutoTuneMode::Off {
+            let resources = HostResources::probe(Some(&data_dir));
+            let workload = scan_workload_snapshot(&data_dir);
+            let plan = compute_autotune_plan(
+                &effective_autotune,
+                resources,
+                workload,
+                page_size,
+                db_config.durability,
+                config.auto_tune_overrides,
+            );
+            db_config.group_commit_window_us = plan.group_commit_window_us;
+            db_config.wal_max_mib = ((plan.checkpoint_wal_bytes / (1024 * 1024)) as usize).max(4);
+            db_config.work_mem_bytes = Some(plan.work_mem_bytes);
+            if db_config.io_engine == IoEngineMode::Auto {
+                db_config.io_engine = if plan.prefer_uring {
+                    IoEngineMode::IoUringDirect
+                } else {
+                    IoEngineMode::Posix
+                };
+            }
+            (
+                plan.buffer_pool_mib,
+                plan.raw_frame_pages,
+                plan.swizzled_node_cap,
+                plan.per_db_buffer_pool_mib,
+                plan.max_connections,
+                plan.max_open_dbs,
+                plan.max_active_queries,
+                plan.query_mem_pool_bytes,
+                plan.work_mem_bytes,
+                plan.checkpoint_wal_bytes,
+                Duration::from_secs(plan.checkpoint_interval_secs),
+                Duration::from_secs(plan.idle_connection_timeout_secs),
+                Duration::from_secs(plan.idle_in_tx_timeout_secs),
+                effective_autotune.dynamic_stabilizer,
+                plan.rss_soft_limit_bytes,
+                plan.rss_hard_limit_bytes,
+                Some(plan),
+            )
+        } else {
+            let total_mib = config.total_buffer_pool_mib.max(1);
+            let budget_bytes = total_mib * 1024 * 1024;
+            let raw_pages = ((budget_bytes * 5 / 8) / page_size).max(64);
+            let swizzled_cap = (raw_pages / 8).clamp(32, 320);
+            let per_db_cap_mib = (total_mib / 2).max(2);
+            (
+                total_mib,
+                raw_pages,
+                swizzled_cap,
+                per_db_cap_mib,
+                config.max_connections.max(1),
+                config.max_open_dbs.max(4),
+                config.max_active_queries.max(1),
+                config.query_mem_pool_bytes.max(1024 * 1024),
+                config.work_mem_bytes.max(1024),
+                config.checkpoint_wal_bytes,
+                config.checkpoint_interval,
+                config.idle_connection_timeout,
+                config.idle_in_tx_timeout,
+                false,
+                0,
+                0,
+                None,
+            )
+        };
+
+        let frame_budget = FrameBudget::with_limits(raw_pages, swizzled_cap);
         db_config.buffer_pool_mib = db_config.buffer_pool_mib.min(per_db_cap_mib).max(1);
 
         let shared = Arc::new(ServerShared {
@@ -519,13 +722,24 @@ impl DinkySqlServer {
             databases: RwLock::new(HashMap::new()),
             next_conn_id: CachePadded(AtomicU32::new(1)),
             active_connections: CachePadded(AtomicUsize::new(0)),
-            max_connections: config.max_connections.max(1),
+            max_connections,
+            max_open_dbs,
+            query_gate: QueryGate::new(max_active_queries),
+            query_mem_pool_bytes,
+            base_work_mem_bytes,
+            idle_connection_timeout,
+            idle_in_tx_timeout,
+            dynamic_stabilizer,
+            rss_soft_limit_bytes,
+            rss_hard_limit_bytes,
+            rss_pressure_level: CachePadded(AtomicU8::new(0)),
+            autotune_plan,
             total_connections: CachePadded(AtomicU64::new(0)),
             rejected_connections: CachePadded(AtomicU64::new(0)),
             total_queries: CachePadded(AtomicU64::new(0)),
             checkpoints_run: CachePadded(AtomicU64::new(0)),
-            checkpoint_wal_bytes: config.checkpoint_wal_bytes,
-            checkpoint_interval: config.checkpoint_interval,
+            checkpoint_wal_bytes,
+            checkpoint_interval,
             started_at: Instant::now(),
         });
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -705,6 +919,24 @@ impl DinkySqlServer {
         &self.data_dir
     }
 
+    /// Returns the resolved [`AutoTunePlan`] when auto-tuning is enabled.
+    #[inline]
+    pub fn autotune_plan(&self) -> Option<&AutoTunePlan> {
+        self.shared.autotune_plan.as_ref()
+    }
+
+    /// Returns the effective server-wide buffer pool budget in MiB.
+    #[inline]
+    pub fn effective_buffer_pool_mib(&self) -> usize {
+        self.shared.total_buffer_pool_mib
+    }
+
+    /// Returns the effective maximum concurrent client connection cap.
+    #[inline]
+    pub fn effective_max_connections(&self) -> usize {
+        self.shared.max_connections
+    }
+
     /// Signals graceful shutdown, joins accept/worker/checkpoint threads, checkpoints open databases,
     /// and unlinks the Unix socket file.
     pub fn shutdown(mut self) {
@@ -771,6 +1003,7 @@ fn background_checkpoint_loop(shared: Arc<ServerShared>, shutdown: Arc<AtomicBoo
     let half_interval = (shared.checkpoint_interval / 2).max(CHECKPOINT_SLEEP_SLICE);
     let wake_period = CHECKPOINT_WAKE_MAX.min(half_interval);
     let interval_ms = (shared.checkpoint_interval.as_millis() as u64).max(1);
+    let mut rr_cursor = 0usize;
 
     while !shutdown.load(Ordering::Acquire) {
         let mut slept = Duration::ZERO;
@@ -783,14 +1016,43 @@ fn background_checkpoint_loop(shared: Arc<ServerShared>, shutdown: Arc<AtomicBoo
             break;
         }
 
+        // 1. Live RSS / cgroup stabilizer: detect memory pressure early and shed clean caches
+        //    + force dirty overlay checkpoint before kernel cgroup throttling or OOM kill.
+        let mut rss_pressure = 0u8;
+        if shared.dynamic_stabilizer && shared.rss_soft_limit_bytes > 0 {
+            if let Some(rss) = probe_current_rss_bytes() {
+                if rss >= shared.rss_hard_limit_bytes {
+                    rss_pressure = 2;
+                    shared.rss_pressure_level.store(2, Ordering::Release);
+                    shared.frame_budget.shrink_clean_caches();
+                } else if rss >= shared.rss_soft_limit_bytes {
+                    rss_pressure = 1;
+                    shared.rss_pressure_level.store(1, Ordering::Release);
+                    shared.frame_budget.shrink_clean_caches();
+                } else if rss < (shared.rss_soft_limit_bytes * 90) / 100 {
+                    shared.rss_pressure_level.store(0, Ordering::Release);
+                } else {
+                    rss_pressure = shared.rss_pressure_level.load(Ordering::Acquire);
+                }
+            }
+        }
+
         let entries: Vec<Arc<SharedDbEntry>> =
             shared.databases.read().unwrap().values().cloned().collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let n = entries.len();
+        let start = rr_cursor % n;
+        rr_cursor = rr_cursor.wrapping_add(1);
         let now_ms = shared.elapsed_ms();
 
-        for entry in entries {
+        // 2. Round-robin fair checkpointing across all open DBs so one huge DB cannot starve peers.
+        for offset in 0..n {
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
+            let entry = &entries[(start + offset) % n];
             let cur_wal = entry.db.wal_stats().bytes_written;
             let last_wal = entry.last_checkpoint_wal_bytes.load(Ordering::Acquire);
             let wal_delta = cur_wal.saturating_sub(last_wal);
@@ -808,8 +1070,9 @@ fn background_checkpoint_loop(shared: Arc<ServerShared>, shutdown: Arc<AtomicBoo
             let wal_exceeded =
                 shared.checkpoint_wal_bytes > 0 && wal_delta >= shared.checkpoint_wal_bytes;
             let age_exceeded = has_overlay && age_ms >= interval_ms;
+            let pressure_flush = rss_pressure > 0 && has_overlay;
 
-            if (wal_exceeded || age_exceeded) && entry.db.checkpoint().is_ok() {
+            if (wal_exceeded || age_exceeded || pressure_flush) && entry.db.checkpoint().is_ok() {
                 let post_wal = entry.db.wal_stats().bytes_written;
                 entry
                     .last_checkpoint_wal_bytes
@@ -1413,10 +1676,19 @@ fn serve_rpc_connection<R: Read, W: Write>(
     let mut session = Session::new(conn_id);
     session.client_caps = SERVER_CAPABILITIES;
     let mut authenticated = shared.password.is_none();
+    let mut last_activity = Instant::now();
+    let mut tx_last_activity: Option<Instant> = None;
 
     while !shutdown.load(Ordering::Acquire) {
         let (op, flags) = match crate::protocol::read_frame_into(&mut reader, &mut rx_buf) {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                let now = Instant::now();
+                last_activity = now;
+                if session.in_tx {
+                    tx_last_activity = Some(now);
+                }
+                frame
+            }
             Err(ServerError::Io(ref err))
                 if matches!(
                     err.kind(),
@@ -1425,6 +1697,25 @@ fn serve_rpc_connection<R: Read, W: Write>(
                         | io::ErrorKind::Interrupted
                 ) =>
             {
+                // Auto-rollback abandoned idle-in-transaction sessions so one forgotten client
+                // can never pin `min_active_snapshot()` and starve MVCC GC / WAL truncation.
+                if session.in_tx
+                    && !shared.idle_in_tx_timeout.is_zero()
+                    && tx_last_activity
+                        .is_some_and(|t| t.elapsed() >= shared.idle_in_tx_timeout)
+                {
+                    if let Some(ref engine) = session.engine {
+                        let _ = engine.execute_sql("ROLLBACK");
+                    }
+                    session.in_tx = false;
+                    tx_last_activity = None;
+                }
+                if !session.in_tx
+                    && !shared.idle_connection_timeout.is_zero()
+                    && last_activity.elapsed() >= shared.idle_connection_timeout
+                {
+                    break;
+                }
                 continue;
             }
             Err(ServerError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -1443,6 +1734,11 @@ fn serve_rpc_connection<R: Read, W: Write>(
             Ok(req) => dispatch_rpc_request(&mut session, &shared, &mut authenticated, req),
             Err(err) => Response::Err(err.to_string()),
         };
+        if session.in_tx {
+            tx_last_activity = Some(Instant::now());
+        } else {
+            tx_last_activity = None;
+        }
         let allow_lz4 = default_lz4 || (flags & FRAME_FLAG_LZ4) != 0;
         if send_rpc_response(&mut writer, &resp, allow_lz4).is_err() {
             break;
@@ -1990,9 +2286,32 @@ fn execute_single_statement(
         None
     };
 
+    // Under hard RSS pressure, fail new heavy queries fast with retryable SQLSTATE 53200 instead
+    // of letting the Linux OOM killer terminate the daemon and drop all tenants. Always allow
+    // COMMIT/ROLLBACK through so in-flight transactions can release locks & snapshots immediately.
+    let pressure = shared.rss_pressure_level.load(Ordering::Acquire);
+    if pressure >= 2 && !is_commit && !is_full_rollback {
+        return Err(WireError::new(
+            1041,
+            "53200",
+            "Server under high memory pressure; retry query shortly",
+        ));
+    }
+
+    // Acquire bounded active-query execution permit and dynamically scale `work_mem_bytes` across
+    // currently active queries (and halve under soft RSS pressure) so concurrent sorts/joins stay
+    // inside `query_mem_pool_bytes`.
+    let (_q_permit, active_q) = shared.query_gate.acquire();
+    let mut dyn_work_mem = (shared.query_mem_pool_bytes / active_q.max(1))
+        .clamp(1024 * 1024, shared.base_work_mem_bytes.max(1024 * 1024));
+    if pressure >= 1 {
+        dyn_work_mem = (dyn_work_mem / 2).max(512 * 1024);
+    }
+
     // Ensure engine exists before running SQL.
     let (res, engine_last_id) = {
         let engine = session.ensure_engine(shared)?;
+        engine.set_work_mem_bytes(dyn_work_mem);
         let res = if params.is_empty() {
             engine.execute_sql(&exec_sql)
         } else {
@@ -2000,6 +2319,9 @@ fn execute_single_statement(
         };
         (res, engine.last_insert_id())
     };
+    if let Some(ref entry) = session.db_entry {
+        entry.touch(shared.elapsed_ms());
+    }
     let res = res.map_err(WireError::from_exec)?;
 
     // Track transaction status flags and stamp dirty DB age for background auto-checkpointing.

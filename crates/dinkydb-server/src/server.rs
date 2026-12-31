@@ -112,17 +112,27 @@ impl Drop for DinkyServer {
     }
 }
 
+const MAX_STANDALONE_RPC_CONNECTIONS: usize = 128;
+const STANDALONE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 fn accept_loop(
     listener: UnixListener,
     db: Arc<Database>,
     shutdown: Arc<AtomicBool>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) {
+    let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _addr)) => {
                 if shutdown.load(Ordering::Acquire) {
                     break;
+                }
+                // Enforce bounded worker threads so idle clients cannot exhaust OS threads/stacks.
+                if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_STANDALONE_RPC_CONNECTIONS {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
                 }
                 // Reap already-finished worker handles so long-running servers do not leak metadata.
                 let mut guard = workers.lock().unwrap_or_else(|e| e.into_inner());
@@ -130,14 +140,24 @@ fn accept_loop(
 
                 let client_db = db.clone();
                 let client_shutdown = shutdown.clone();
-                if let Ok(handle) = thread::Builder::new()
+                let client_active = active_conns.clone();
+                match thread::Builder::new()
                     .name("dinky-rpc".into())
                     .stack_size(512 * 1024)
                     .spawn(move || {
+                        struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+                        impl Drop for ActiveGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _g = ActiveGuard(client_active);
                         handle_connection(stream, client_db, client_shutdown);
-                    })
-                {
-                    guard.push(handle);
+                    }) {
+                    Ok(handle) => guard.push(handle),
+                    Err(_) => {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -157,17 +177,24 @@ fn handle_connection(stream: UnixStream, db: Arc<Database>, shutdown: Arc<Atomic
     let mut reader = BufReader::with_capacity(32 * 1024, stream);
     let mut writer = BufWriter::with_capacity(32 * 1024, write_stream);
     let mut rx_buf = Vec::with_capacity(4096);
+    let mut last_activity = std::time::Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
         // 1. Read and verify one framed RPC request into reusable scratch buffer.
         let (op, _flags) = match crate::protocol::read_frame_into(&mut reader, &mut rx_buf) {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                last_activity = std::time::Instant::now();
+                frame
+            }
             Err(ServerError::Io(ref err))
                 if matches!(
                     err.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
+                if last_activity.elapsed() >= STANDALONE_IDLE_TIMEOUT {
+                    break;
+                }
                 continue;
             }
             Err(ServerError::Io(ref err)) if err.kind() == io::ErrorKind::Interrupted => {

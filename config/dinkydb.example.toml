@@ -6,20 +6,32 @@
 profile = "htap-fast"
 
 [storage]
-# 4096 or 16384 bytes (16 KiB recommended for NVMe / modern ARM64 flash)
+# 4096, 16384, or 65536 bytes (16 KiB recommended for NVMe / modern ARM64 flash)
 page_size_bytes = 16384
-# posix | io_uring_direct (Linux)
-io_engine = "posix"
+# auto | posix | io_uring_direct (Linux)
+io_engine = "auto"
 # Always-on BLAKE3 (page_id, epoch, payload) integrity tags
 verify_checksums_on_read = true
 # Out-of-place page bin-packing + lifetime grouping (cuts flash write amplification)
 flash_nowa_packing = true
 
 [memory]
-# Hard user-space buffer pool cap (no OS mmap)
+# Hard user-space buffer pool cap (no OS mmap); auto-tuned when [auto_tune].mode != "off"
 buffer_pool_mib = 128
+# Per-query external spill threshold in MiB (auto-scaled when [auto_tune] is enabled)
+work_mem_mib = 16
 # Promote hot skewed records into the in-memory top tier (2-Tree)
 hot_record_tier_mib = 16
+
+[auto_tune]
+# off | embedded | edge | server | dedicated
+mode = "server"
+# Optional cap on effective RAM % (5..=80); respects Linux cgroup v1/v2 MemoryHigh/MemoryMax
+# max_ram_percent = 45
+# Periodic live RSS / WAL / snapshot stabilizer loop in `dinky serve`
+dynamic_stabilizer = true
+# Emit resolved tuning plan summary on startup
+explain = true
 
 [concurrency]
 # si (Snapshot Isolation default) | ssi (Serializable Snapshot Isolation)

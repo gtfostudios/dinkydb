@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 pub use dinkydb_core::{
-    cmp_decimal, codecs, decimal_add, decimal_digit_count, decimal_div, decimal_floor_parts,
-    decimal_mul, decimal_rem, decimal_sub, decimal_to_f64, decode_i64_key, decode_row,
-    decode_u64_key, encode_i64_key, encode_row, encode_u64_key, format_decimal, normalize_decimal,
-    parse_decimal_str, pow10_i128, pow10_u128, rescale_decimal, BinaryFuse8, CoreError,
-    CountMinSketch, DinkyConfig, DurabilityMode, EncryptionConfig, FrameBudget, GrafiteFilter,
-    HyperLogLog, IsolationMode, MementoFilter, NamedProfile, PgmIndex, RadixSpline, RowLockKind,
-    RowLockWait, StorageEngine, Superblock, Tpm2Mode, Transaction, TxError, Value, WalStats,
-    MAX_DECIMAL_SCALE,
+    apply_embedded_autotune, cmp_decimal, codecs, compute_autotune_plan, decimal_add,
+    decimal_digit_count, decimal_div, decimal_floor_parts, decimal_mul, decimal_rem, decimal_sub,
+    decimal_to_f64, decode_i64_key, decode_row, decode_u64_key, encode_i64_key, encode_row,
+    encode_u64_key, format_decimal, normalize_decimal, parse_decimal_str, pow10_i128, pow10_u128,
+    probe_current_rss_bytes, rescale_decimal, scan_workload_snapshot, AutoTuneConfig, AutoTuneMode,
+    AutoTuneOverrides, AutoTunePlan, BinaryFuse8, CoreError, CountMinSketch, DinkyConfig,
+    DurabilityMode, EncryptionConfig, FrameBudget, GrafiteFilter, HostResources, HyperLogLog,
+    IoEngineMode, IsolationMode, MementoFilter, NamedProfile, PgmIndex, RadixSpline, RowLockKind,
+    RowLockWait, StorageClass, StorageEngine, Superblock, Tpm2Mode, Transaction, TxError, Value,
+    WalStats, WorkloadSnapshot, MAX_DECIMAL_SCALE,
 };
 pub use dinkydb_exec::{
     format_unix_utc, parse_iso_datetime_secs, parse_timestamp_value_secs,
@@ -61,13 +63,18 @@ impl Database {
     /// [`FrameBudget`] across multiple databases inside one daemon process.
     pub fn open_with_budget(
         path: impl AsRef<Path>,
-        config: DinkyConfig,
+        mut config: DinkyConfig,
         shared_budget: Option<Arc<FrameBudget>>,
     ) -> Result<Self, CoreError> {
         let db_path = path.as_ref();
+        // Apply embedded auto-tuning when requested and not governed by a server-wide `FrameBudget`.
+        if shared_budget.is_none() && config.auto_tune.mode != AutoTuneMode::Off {
+            let _ = apply_embedded_autotune(&mut config, db_path);
+        }
         let wal_path = wal_path_for(db_path);
+        let prefer_uring = !matches!(config.io_engine, IoEngineMode::Posix);
         let io: Arc<dyn StorageIo> =
-            dinkydb_io::open_best_io(db_path, config.page_size_bytes, true)?;
+            dinkydb_io::open_best_io(db_path, config.page_size_bytes, prefer_uring)?;
         let wal_io: Arc<dyn WalIo> = Arc::new(PosixWalIo::open(&wal_path)?);
         let engine = StorageEngine::open_with_budget(io, wal_io, config, shared_budget)?;
         Ok(Self {
@@ -79,6 +86,16 @@ impl Database {
     /// Opens an existing `.dinky` database strictly read-only (replaying any committed sibling
     /// `.wal` frames in memory without writing, creating, or truncating files on disk).
     pub fn open_read_only(path: impl AsRef<Path>, config: DinkyConfig) -> Result<Self, CoreError> {
+        Self::open_read_only_with_budget(path, config, None)
+    }
+
+    /// Opens an existing `.dinky` database strictly read-only, optionally sharing a server-wide
+    /// [`FrameBudget`].
+    pub fn open_read_only_with_budget(
+        path: impl AsRef<Path>,
+        config: DinkyConfig,
+        shared_budget: Option<Arc<FrameBudget>>,
+    ) -> Result<Self, CoreError> {
         let db_path = path.as_ref();
         let wal_path = wal_path_for(db_path);
         let io: Arc<dyn StorageIo> = Arc::new(PosixFileIo::open_read_only(
@@ -86,7 +103,8 @@ impl Database {
             config.page_size_bytes,
         )?);
         let wal_io: Arc<dyn WalIo> = Arc::new(PosixWalIo::open_read_only(&wal_path)?);
-        let engine = StorageEngine::open_read_only(io, wal_io, config)?;
+        let engine =
+            StorageEngine::open_read_only_with_budget(io, wal_io, config, shared_budget)?;
         Ok(Self {
             engine,
             shared_catalog: OnceLock::new(),
@@ -166,7 +184,11 @@ impl Database {
         let shared = self
             .shared_catalog
             .get_or_init(|| SharedCatalog::recover(&self.engine));
-        QueryEngine::with_shared_catalog(Arc::clone(&self.engine), Arc::clone(shared))
+        let eng = QueryEngine::with_shared_catalog(Arc::clone(&self.engine), Arc::clone(shared));
+        if let Some(wm) = self.engine.config().work_mem_bytes {
+            eng.set_work_mem_bytes(wm);
+        }
+        eng
     }
 
     /// Returns a zero-copy `O(1)` snapshot of this database's recovered [`dinkydb_sql::SchemaCatalog`]

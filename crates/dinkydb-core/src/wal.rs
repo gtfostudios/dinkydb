@@ -294,6 +294,7 @@ impl<T> std::ops::Deref for CachePadded<T> {
 pub struct GroupCommitWal {
     io: Arc<dyn WalIo>,
     durability: DurabilityMode,
+    group_commit_window_us: u64,
     next_lsn: CachePadded<AtomicU64>,
     state: Mutex<GroupCommitState>,
     cvar: Condvar,
@@ -301,13 +302,24 @@ pub struct GroupCommitWal {
     sync_calls: CachePadded<AtomicU64>,
     group_batches: CachePadded<AtomicU64>,
     bytes_written: CachePadded<AtomicU64>,
+    last_batch_len: CachePadded<AtomicU64>,
 }
 
 impl GroupCommitWal {
     pub fn new(io: Arc<dyn WalIo>, durability: DurabilityMode, initial_lsn: u64) -> Self {
+        Self::with_window(io, durability, initial_lsn, 0)
+    }
+
+    pub fn with_window(
+        io: Arc<dyn WalIo>,
+        durability: DurabilityMode,
+        initial_lsn: u64,
+        group_commit_window_us: u64,
+    ) -> Self {
         Self {
             io,
             durability,
+            group_commit_window_us,
             next_lsn: CachePadded(AtomicU64::new(initial_lsn.saturating_add(1))),
             state: Mutex::new(GroupCommitState {
                 queue: VecDeque::new(),
@@ -321,6 +333,7 @@ impl GroupCommitWal {
             sync_calls: CachePadded(AtomicU64::new(0)),
             group_batches: CachePadded(AtomicU64::new(0)),
             bytes_written: CachePadded(AtomicU64::new(0)),
+            last_batch_len: CachePadded(AtomicU64::new(1)),
         }
     }
 
@@ -362,12 +375,31 @@ impl GroupCommitWal {
         // Wait until either our ticket has been flushed by a leader or it is our turn to lead.
         while st.completed_ticket < my_ticket {
             if !st.flushing {
+                // Adaptive group-commit coalescing: zero delay for single-writer traffic, and a
+                // bounded wait up to `min(group_commit_window_us, 250us)` only when recent batches
+                // saw concurrent writers arriving together.
+                if self.durability == DurabilityMode::GroupCommit
+                    && self.group_commit_window_us > 0
+                    && st.queue.len() == 1
+                    && self.last_batch_len.load(Ordering::Relaxed) > 1
+                {
+                    let wait = std::time::Duration::from_micros(self.group_commit_window_us.min(250));
+                    let (next_st, _) = self.cvar.wait_timeout(st, wait).unwrap();
+                    st = next_st;
+                    if st.completed_ticket >= my_ticket {
+                        break;
+                    }
+                    if st.flushing {
+                        continue;
+                    }
+                }
                 // Become the group-commit leader and drain every currently queued commit frame.
                 st.flushing = true;
                 let drained: Vec<PendingCommit> = st.queue.drain(..).collect();
                 drop(st);
 
                 let batch_count = drained.len() as u64;
+                self.last_batch_len.store(batch_count, Ordering::Relaxed);
                 let max_ticket = drained.last().map_or(my_ticket, |p| p.ticket);
                 let total_bytes: usize = drained.iter().map(|p| p.frame_bytes.len()).sum();
                 let mut combined = Vec::with_capacity(total_bytes);

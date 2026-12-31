@@ -779,15 +779,19 @@ fn ensure_linux_malloc_arena_tuning() {}
 
 fn run_serve(args: &[String]) -> ExitCode {
     ensure_linux_malloc_arena_tuning();
-    let usage = "usage: dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--rpc-socket <PATH> | --no-rpc-socket] [--rpc-tcp <HOST:PORT> | --no-rpc-tcp] [--no-legacy-wire] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]";
+    let usage = "usage: dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--rpc-socket <PATH> | --no-rpc-socket] [--rpc-tcp <HOST:PORT> | --no-rpc-tcp] [--no-legacy-wire] [--auto-tune <off|embedded|edge|server|dedicated>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--max-open-dbs <N>] [--idle-timeout <SECS>] [--idle-tx-timeout <SECS>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]";
     let mut data_dir: Option<PathBuf> = None;
     let mut unix_socket: Option<PathBuf> = None;
     let mut tcp_addr: Option<SocketAddr> = None;
     let mut rpc_unix_override: Option<Option<PathBuf>> = None;
     let mut rpc_tcp_override: Option<Option<SocketAddr>> = None;
     let mut enable_legacy_wire = true;
-    let mut total_buffer_pool_mib: usize = 64;
-    let mut max_connections: usize = 64;
+    let mut total_buffer_pool_mib: Option<usize> = None;
+    let mut max_connections: Option<usize> = None;
+    let mut max_open_dbs: Option<usize> = None;
+    let mut idle_timeout_secs: Option<u64> = None;
+    let mut idle_tx_timeout_secs: Option<u64> = None;
+    let mut auto_tune_cli: Option<dinkydb::AutoTuneMode> = None;
     let mut password: Option<String> = None;
     let mut password_file: Option<PathBuf> = None;
     let mut db_config = DinkyConfig::for_profile(NamedProfile::HtapFast);
@@ -859,13 +863,32 @@ fn run_serve(args: &[String]) -> ExitCode {
                 enable_legacy_wire = false;
                 i += 1;
             }
+            "--auto-tune" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with("--"))
+                    .map(String::as_str);
+                if let Some(v) = val {
+                    let Some(mode) = dinkydb::AutoTuneMode::parse_str(v) else {
+                        eprintln!(
+                            "error: invalid --auto-tune mode '{v}' (expected off|embedded|edge|server|dedicated)"
+                        );
+                        return ExitCode::FAILURE;
+                    };
+                    auto_tune_cli = Some(mode);
+                    i += 2;
+                } else {
+                    auto_tune_cli = Some(dinkydb::AutoTuneMode::Server);
+                    i += 1;
+                }
+            }
             "--buffer-pool-mib" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("error: --buffer-pool-mib requires an integer MiB budget");
                     return ExitCode::FAILURE;
                 };
                 match val.parse::<usize>() {
-                    Ok(mib) if mib > 0 => total_buffer_pool_mib = mib,
+                    Ok(mib) if mib > 0 => total_buffer_pool_mib = Some(mib),
                     _ => {
                         eprintln!("error: --buffer-pool-mib must be a positive integer");
                         return ExitCode::FAILURE;
@@ -879,9 +902,51 @@ fn run_serve(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 match val.parse::<usize>() {
-                    Ok(n) if n > 0 => max_connections = n,
+                    Ok(n) if n > 0 => max_connections = Some(n),
                     _ => {
                         eprintln!("error: --max-connections must be a positive integer");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--max-open-dbs" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --max-open-dbs requires a positive integer");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if n > 0 => max_open_dbs = Some(n),
+                    _ => {
+                        eprintln!("error: --max-open-dbs must be a positive integer");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--idle-timeout" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --idle-timeout requires seconds (0 = disabled)");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<u64>() {
+                    Ok(s) => idle_timeout_secs = Some(s),
+                    Err(_) => {
+                        eprintln!("error: --idle-timeout must be a non-negative integer");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--idle-tx-timeout" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --idle-tx-timeout requires seconds (0 = disabled)");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<u64>() {
+                    Ok(s) => idle_tx_timeout_secs = Some(s),
+                    Err(_) => {
+                        eprintln!("error: --idle-tx-timeout must be a non-negative integer");
                         return ExitCode::FAILURE;
                     }
                 }
@@ -975,9 +1040,33 @@ fn run_serve(args: &[String]) -> ExitCode {
         cfg.rpc_tcp_addr = rpc_tcp;
     }
     cfg.password = password;
+    if let Some(mode) = auto_tune_cli {
+        cfg.auto_tune.mode = mode;
+    } else if db_config.auto_tune.mode != dinkydb::AutoTuneMode::Off {
+        cfg.auto_tune = db_config.auto_tune.clone();
+    }
+    cfg.auto_tune_overrides = dinkydb::AutoTuneOverrides {
+        total_buffer_pool_mib,
+        max_connections,
+        max_open_dbs,
+        work_mem_bytes: db_config.work_mem_bytes,
+        idle_connection_timeout_secs: idle_timeout_secs,
+        idle_in_tx_timeout_secs: idle_tx_timeout_secs,
+        io_engine: Some(db_config.io_engine),
+        ..Default::default()
+    };
     cfg.db_config = db_config;
-    cfg.total_buffer_pool_mib = total_buffer_pool_mib;
-    cfg.max_connections = max_connections;
+    cfg.total_buffer_pool_mib = total_buffer_pool_mib.unwrap_or(64);
+    cfg.max_connections = max_connections.unwrap_or(64);
+    if let Some(n) = max_open_dbs {
+        cfg.max_open_dbs = n;
+    }
+    if let Some(s) = idle_timeout_secs {
+        cfg.idle_connection_timeout = std::time::Duration::from_secs(s);
+    }
+    if let Some(s) = idle_tx_timeout_secs {
+        cfg.idle_in_tx_timeout = std::time::Duration::from_secs(s);
+    }
     cfg.enable_legacy_sql_wire = enable_legacy_wire;
 
     match DinkySqlServer::start(cfg) {
@@ -1005,9 +1094,12 @@ fn run_serve(args: &[String]) -> ExitCode {
                 env!("CARGO_PKG_VERSION"),
                 endpoints.join(", "),
                 srv.data_dir().display(),
-                total_buffer_pool_mib,
-                max_connections
+                srv.effective_buffer_pool_mib(),
+                srv.effective_max_connections()
             );
+            if let Some(plan) = srv.autotune_plan() {
+                println!("dinkydb auto-tune: {}", plan.summary_line());
+            }
             // Apply unprivileged Landlock FS + W^X seccomp self-confinement after socket bind.
             let mut sb_policy =
                 dinkydb_sandbox::SandboxPolicy::standard(dinkydb_sandbox::SandboxMode::Auto)

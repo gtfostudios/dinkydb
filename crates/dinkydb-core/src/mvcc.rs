@@ -471,10 +471,11 @@ impl StorageEngine {
             }
         }
 
-        let wal = Arc::new(GroupCommitWal::new(
+        let wal = Arc::new(GroupCommitWal::with_window(
             wal_io,
             config.durability,
             report.max_lsn,
+            config.group_commit_window_us,
         ));
 
         Ok(Arc::new(Self {
@@ -496,13 +497,20 @@ impl StorageEngine {
     /// Opens an existing `.dinky` database strictly read-only: reads the BLAKE3-verified
     /// superblock, catalog, and any committed WAL frames into memory without writing,
     /// creating, or truncating any file on disk (safe under `ReadOnlyPaths=` / `0440` mounts).
-    pub fn open_read_only(
+    /// Opens an existing `.dinky` database strictly read-only, optionally sharing a server-wide
+    /// [`FrameBudget`].
+    pub fn open_read_only_with_budget(
         io: Arc<dyn StorageIo>,
         wal_io: Arc<dyn WalIo>,
         config: DinkyConfig,
+        shared_budget: Option<Arc<FrameBudget>>,
     ) -> Result<Arc<Self>, CoreError> {
-        let cap_frames = (config.buffer_pool_mib * 1024 * 1024) / config.page_size_bytes.max(4096);
-        let pool = Arc::new(BufferPool::new(io.clone(), cap_frames.max(32))?);
+        let cap_frames =
+            ((config.buffer_pool_mib * 1024 * 1024) / config.page_size_bytes.max(4096)).max(32);
+        let pool = match shared_budget {
+            Some(budget) => BufferPool::with_shared_budget(io.clone(), cap_frames, budget)?,
+            None => Arc::new(BufferPool::new(io.clone(), cap_frames)?),
+        };
 
         if io.file_len()? == 0 {
             return Err(CoreError::InvalidSuperblock(
@@ -558,10 +566,11 @@ impl StorageEngine {
             }
         }
 
-        let wal = Arc::new(GroupCommitWal::new(
+        let wal = Arc::new(GroupCommitWal::with_window(
             wal_io,
             config.durability,
             report.max_lsn,
+            config.group_commit_window_us,
         ));
 
         Ok(Arc::new(Self {
@@ -580,8 +589,31 @@ impl StorageEngine {
         }))
     }
 
+    pub fn open_read_only(
+        io: Arc<dyn StorageIo>,
+        wal_io: Arc<dyn WalIo>,
+        config: DinkyConfig,
+    ) -> Result<Arc<Self>, CoreError> {
+        Self::open_read_only_with_budget(io, wal_io, config, None)
+    }
+
     pub fn config(&self) -> &DinkyConfig {
         &self.config
+    }
+
+    /// Number of currently open MVCC transaction snapshots pinned on this storage engine.
+    pub fn active_snapshot_count(&self) -> usize {
+        self.coordinator
+            .lock()
+            .unwrap()
+            .active_snapshots
+            .values()
+            .sum()
+    }
+
+    /// Drops clean cached pages in this engine's buffer pool (used by the live memory stabilizer).
+    pub fn drop_clean_cache(&self) {
+        self.pool.drop_clean_cache();
     }
 
     pub fn superblock(&self) -> Superblock {

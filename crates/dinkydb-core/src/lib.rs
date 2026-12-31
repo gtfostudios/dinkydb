@@ -3,12 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod autotune;
 pub mod btree;
 pub mod bulk;
 pub mod mvcc;
 pub mod record;
 pub mod wal;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use dinkydb_io::{
@@ -17,6 +19,11 @@ use dinkydb_io::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use autotune::{
+    apply_embedded_autotune, compute_autotune_plan, probe_current_rss_bytes,
+    scan_workload_snapshot, AutoTuneConfig, AutoTuneMode, AutoTuneOverrides, AutoTunePlan,
+    HostResources, StorageClass, WorkloadSnapshot,
+};
 pub use btree::{key_head, shortest_separator, BTree, INLINE_VALUE_THRESHOLD};
 pub use bulk::{BULK_FILL_PERCENT, CHECKPOINT_BULK_THRESHOLD};
 pub use dinkydb_io::FrameBudget;
@@ -118,19 +125,50 @@ impl Default for EncryptionConfig {
     }
 }
 
+/// Storage page I/O backend preference (`[storage].io_engine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IoEngineMode {
+    /// Let auto-tuning or platform defaults pick the best backend (`io_uring` vs `posix`).
+    #[default]
+    Auto,
+    /// Portable lockless `pread`/`pwrite` POSIX I/O (zero per-DB ring/FD/memlock overhead).
+    Posix,
+    /// Prefer Linux `io_uring` (`O_DIRECT` with graceful buffered/POSIX fallback).
+    IoUringDirect,
+}
+
 /// Runtime + portable database configuration (hybrid `.dinky` header + `dinkydb.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DinkyConfig {
     pub profile: NamedProfile,
     pub page_size_bytes: usize,
+    #[serde(default)]
+    pub io_engine: IoEngineMode,
     pub buffer_pool_mib: usize,
     pub isolation: IsolationMode,
     pub durability: DurabilityMode,
+    #[serde(default = "default_conflict_retries")]
+    pub conflict_retries: usize,
     pub group_commit_window_us: u64,
+    #[serde(default = "default_wal_max_mib")]
+    pub wal_max_mib: usize,
+    #[serde(default)]
+    pub work_mem_bytes: Option<usize>,
     pub verify_checksums_on_read: bool,
     pub flash_nowa_packing: bool,
     #[serde(default)]
     pub encryption: EncryptionConfig,
+    #[serde(default)]
+    pub auto_tune: AutoTuneConfig,
+}
+
+fn default_conflict_retries() -> usize {
+    4
+}
+
+fn default_wal_max_mib() -> usize {
+    64
 }
 
 impl DinkyConfig {
@@ -139,53 +177,75 @@ impl DinkyConfig {
             NamedProfile::EdgeFlash => Self {
                 profile,
                 page_size_bytes: DEFAULT_PAGE_SIZE,
+                io_engine: IoEngineMode::Auto,
                 buffer_pool_mib: 64,
                 isolation: IsolationMode::Si,
                 durability: DurabilityMode::CheckpointSync,
+                conflict_retries: 4,
                 group_commit_window_us: 2_000,
+                wal_max_mib: 16,
+                work_mem_bytes: None,
                 verify_checksums_on_read: true,
                 flash_nowa_packing: true,
                 encryption: EncryptionConfig::default(),
+                auto_tune: AutoTuneConfig::default(),
             },
             NamedProfile::HtapFast => Self {
                 profile,
                 page_size_bytes: DEFAULT_PAGE_SIZE,
+                io_engine: IoEngineMode::Auto,
                 buffer_pool_mib: 256,
                 isolation: IsolationMode::Si,
                 durability: DurabilityMode::GroupCommit,
+                conflict_retries: 4,
                 group_commit_window_us: 1_000,
+                wal_max_mib: 64,
+                work_mem_bytes: None,
                 verify_checksums_on_read: true,
                 flash_nowa_packing: true,
                 encryption: EncryptionConfig::default(),
+                auto_tune: AutoTuneConfig::default(),
             },
             NamedProfile::StrictAcid => Self {
                 profile,
                 page_size_bytes: DEFAULT_PAGE_SIZE,
+                io_engine: IoEngineMode::Auto,
                 buffer_pool_mib: 128,
                 isolation: IsolationMode::Ssi,
                 durability: DurabilityMode::StrictFsync,
+                conflict_retries: 6,
                 group_commit_window_us: 0,
+                wal_max_mib: 32,
+                work_mem_bytes: None,
                 verify_checksums_on_read: true,
                 flash_nowa_packing: true,
                 encryption: EncryptionConfig::default(),
+                auto_tune: AutoTuneConfig::default(),
             },
             NamedProfile::EphemeralCache => Self {
                 profile,
                 page_size_bytes: DEFAULT_PAGE_SIZE,
+                io_engine: IoEngineMode::Posix,
                 buffer_pool_mib: 64,
                 isolation: IsolationMode::Si,
                 durability: DurabilityMode::CheckpointSync,
+                conflict_retries: 2,
                 group_commit_window_us: 5_000,
+                wal_max_mib: 32,
+                work_mem_bytes: None,
                 verify_checksums_on_read: true,
                 flash_nowa_packing: false,
                 encryption: EncryptionConfig::default(),
+                auto_tune: AutoTuneConfig::default(),
             },
         }
     }
 
-    /// Loads a runtime config from TOML text, merging overrides on top of the selected profile.
+    /// Loads a runtime config from TOML text, merging base sections and any `[profiles.<name>]`
+    /// section overrides on top of the selected profile.
     pub fn from_toml_str(src: &str) -> Result<Self, CoreError> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct RawToml {
             profile: Option<NamedProfile>,
             storage: Option<RawStorage>,
@@ -193,27 +253,49 @@ impl DinkyConfig {
             concurrency: Option<RawConcurrency>,
             durability: Option<RawDurability>,
             encryption: Option<RawEncryption>,
+            auto_tune: Option<RawAutoTune>,
+            #[serde(default)]
+            profiles: HashMap<String, RawProfileOverride>,
+        }
+        #[derive(Deserialize, Default)]
+        #[serde(deny_unknown_fields)]
+        struct RawProfileOverride {
+            storage: Option<RawStorage>,
+            memory: Option<RawMemory>,
+            concurrency: Option<RawConcurrency>,
+            durability: Option<RawDurability>,
+            auto_tune: Option<RawAutoTune>,
         }
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct RawStorage {
             page_size_bytes: Option<usize>,
+            io_engine: Option<IoEngineMode>,
             verify_checksums_on_read: Option<bool>,
             flash_nowa_packing: Option<bool>,
         }
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct RawMemory {
             buffer_pool_mib: Option<usize>,
+            hot_record_tier_mib: Option<usize>,
+            work_mem_mib: Option<usize>,
         }
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct RawConcurrency {
             isolation: Option<IsolationMode>,
+            conflict_retries: Option<usize>,
             group_commit_window_us: Option<u64>,
+            wal_max_mib: Option<usize>,
         }
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct RawDurability {
             mode: Option<DurabilityMode>,
         }
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct RawEncryption {
             enabled: Option<bool>,
             tpm2: Option<Tpm2Mode>,
@@ -222,42 +304,121 @@ impl DinkyConfig {
             key_file: Option<PathBuf>,
             recovery_slot: Option<bool>,
         }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawAutoTune {
+            mode: Option<AutoTuneMode>,
+            max_ram_percent: Option<u8>,
+            dynamic_stabilizer: Option<bool>,
+            explain: Option<bool>,
+        }
 
-        let raw: RawToml = toml::from_str(src).map_err(|e| CoreError::Config(e.to_string()))?;
-        let mut cfg = Self::for_profile(raw.profile.unwrap_or(NamedProfile::HtapFast));
-        if let Some(s) = raw.storage {
-            if let Some(ps) = s.page_size_bytes {
-                if ps != 4096 && ps != 16384 && ps != 65536 {
-                    return Err(CoreError::Config(format!(
-                        "unsupported page_size_bytes {ps} (expected 4096, 16384, or 65536)"
-                    )));
+        fn apply_sections(
+            cfg: &mut DinkyConfig,
+            storage: Option<RawStorage>,
+            memory: Option<RawMemory>,
+            concurrency: Option<RawConcurrency>,
+            durability: Option<RawDurability>,
+            auto_tune: Option<RawAutoTune>,
+        ) -> Result<(), CoreError> {
+            if let Some(s) = storage {
+                if let Some(ps) = s.page_size_bytes {
+                    if ps != 4096 && ps != 16384 && ps != 65536 {
+                        return Err(CoreError::Config(format!(
+                            "unsupported page_size_bytes {ps} (expected 4096, 16384, or 65536)"
+                        )));
+                    }
+                    cfg.page_size_bytes = ps;
                 }
-                cfg.page_size_bytes = ps;
+                if let Some(io) = s.io_engine {
+                    cfg.io_engine = io;
+                }
+                if let Some(v) = s.verify_checksums_on_read {
+                    cfg.verify_checksums_on_read = v;
+                }
+                if let Some(f) = s.flash_nowa_packing {
+                    cfg.flash_nowa_packing = f;
+                }
             }
-            if let Some(v) = s.verify_checksums_on_read {
-                cfg.verify_checksums_on_read = v;
+            if let Some(m) = memory {
+                if let Some(mb) = m.buffer_pool_mib {
+                    cfg.buffer_pool_mib = mb.max(4);
+                }
+                let _ = m.hot_record_tier_mib;
+                if let Some(wm_mib) = m.work_mem_mib {
+                    cfg.work_mem_bytes = Some(wm_mib.max(1).saturating_mul(1024 * 1024));
+                }
             }
-            if let Some(f) = s.flash_nowa_packing {
-                cfg.flash_nowa_packing = f;
+            if let Some(c) = concurrency {
+                if let Some(iso) = c.isolation {
+                    cfg.isolation = iso;
+                }
+                if let Some(r) = c.conflict_retries {
+                    cfg.conflict_retries = r.min(64);
+                }
+                if let Some(us) = c.group_commit_window_us {
+                    cfg.group_commit_window_us = us;
+                }
+                if let Some(wm) = c.wal_max_mib {
+                    cfg.wal_max_mib = wm.max(1);
+                }
             }
+            if let Some(d) = durability {
+                if let Some(mode) = d.mode {
+                    cfg.durability = mode;
+                }
+            }
+            if let Some(a) = auto_tune {
+                if let Some(mode) = a.mode {
+                    cfg.auto_tune.mode = mode;
+                }
+                if let Some(pct) = a.max_ram_percent {
+                    if !(5..=80).contains(&pct) {
+                        return Err(CoreError::Config(format!(
+                            "auto_tune.max_ram_percent must be 5..=80 (got {pct})"
+                        )));
+                    }
+                    cfg.auto_tune.max_ram_percent = Some(pct);
+                }
+                if let Some(dyn_s) = a.dynamic_stabilizer {
+                    cfg.auto_tune.dynamic_stabilizer = dyn_s;
+                }
+                if let Some(exp) = a.explain {
+                    cfg.auto_tune.explain = exp;
+                }
+            }
+            Ok(())
         }
-        if let Some(m) = raw.memory {
-            if let Some(mb) = m.buffer_pool_mib {
-                cfg.buffer_pool_mib = mb.max(4);
-            }
-        }
-        if let Some(c) = raw.concurrency {
-            if let Some(iso) = c.isolation {
-                cfg.isolation = iso;
-            }
-            if let Some(us) = c.group_commit_window_us {
-                cfg.group_commit_window_us = us;
-            }
-        }
-        if let Some(d) = raw.durability {
-            if let Some(mode) = d.mode {
-                cfg.durability = mode;
-            }
+
+        let mut raw: RawToml =
+            toml::from_str(src).map_err(|e| CoreError::Config(e.to_string()))?;
+        let selected_profile = raw.profile.unwrap_or(NamedProfile::HtapFast);
+        let mut cfg = Self::for_profile(selected_profile);
+
+        // Apply base top-level tables first, then merge any matching `[profiles.<selected>]` overrides.
+        apply_sections(
+            &mut cfg,
+            raw.storage,
+            raw.memory,
+            raw.concurrency,
+            raw.durability,
+            raw.auto_tune,
+        )?;
+        let profile_key = match selected_profile {
+            NamedProfile::EdgeFlash => "edge-flash",
+            NamedProfile::HtapFast => "htap-fast",
+            NamedProfile::StrictAcid => "strict-acid",
+            NamedProfile::EphemeralCache => "ephemeral-cache",
+        };
+        if let Some(ov) = raw.profiles.remove(profile_key) {
+            apply_sections(
+                &mut cfg,
+                ov.storage,
+                ov.memory,
+                ov.concurrency,
+                ov.durability,
+                ov.auto_tune,
+            )?;
         }
         if let Some(e) = raw.encryption {
             if let Some(enabled) = e.enabled {

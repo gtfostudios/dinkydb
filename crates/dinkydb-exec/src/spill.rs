@@ -210,13 +210,71 @@ where
         return Ok((Vec::new(), 0));
     }
 
-    // 2. K-way merge all sorted temp runs via min-heap.
-    let mut readers: Vec<BufReader<&mut File>> = Vec::with_capacity(run_count);
+    // 2. Multi-pass K-way merge bounding simultaneously open run FDs to `MAX_MERGE_FANIN` (32)
+    //    so multi-GiB sorts never exhaust `RLIMIT_NOFILE`.
+    const MAX_MERGE_FANIN: usize = 32;
+    while runs.len() > MAX_MERGE_FANIN {
+        let mut next_runs: Vec<TempSpillFile> = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
+        let mut iter = runs.into_iter();
+        loop {
+            let mut chunk: Vec<TempSpillFile> = iter.by_ref().take(MAX_MERGE_FANIN).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            if chunk.len() == 1 {
+                next_runs.push(chunk.pop().unwrap());
+                continue;
+            }
+            let merged_tmp = TempSpillFile::create("sort_merge")?;
+            {
+                let mut w = merged_tmp.writer()?;
+                let mut readers: Vec<BufReader<&mut File>> = Vec::with_capacity(chunk.len());
+                for tmp in &mut chunk {
+                    readers.push(tmp.reader_from_start()?);
+                }
+                let mut heap: BinaryHeap<HeapItem<'_, F>> = BinaryHeap::with_capacity(readers.len());
+                let mut seq = 0u64;
+                for (run_idx, reader) in readers.iter_mut().enumerate() {
+                    if let Some((k, r)) = read_framed_entry(reader)? {
+                        heap.push(HeapItem {
+                            run_idx,
+                            seq,
+                            keys: k,
+                            row: r,
+                            cmp: &cmp,
+                        });
+                        seq += 1;
+                    }
+                }
+                while let Some(item) = heap.pop() {
+                    let ridx = item.run_idx;
+                    write_framed_entry(&mut w, &item.keys, &item.row)?;
+                    if let Some((k, r)) = read_framed_entry(&mut readers[ridx])? {
+                        heap.push(HeapItem {
+                            run_idx: ridx,
+                            seq,
+                            keys: k,
+                            row: r,
+                            cmp: &cmp,
+                        });
+                        seq += 1;
+                    }
+                }
+                w.flush()
+                    .map_err(|e| ExecError::Runtime(format!("spill merge flush failed: {e}")))?;
+            }
+            next_runs.push(merged_tmp);
+        }
+        runs = next_runs;
+    }
+
+    // 3. Final K-way merge (at most `MAX_MERGE_FANIN` open FDs).
+    let mut readers: Vec<BufReader<&mut File>> = Vec::with_capacity(runs.len());
     for tmp in &mut runs {
         readers.push(tmp.reader_from_start()?);
     }
 
-    let mut heap: BinaryHeap<HeapItem<'_, F>> = BinaryHeap::with_capacity(run_count);
+    let mut heap: BinaryHeap<HeapItem<'_, F>> = BinaryHeap::with_capacity(readers.len());
     let mut seq = 0u64;
     for (run_idx, reader) in readers.iter_mut().enumerate() {
         if let Some((k, r)) = read_framed_entry(reader)? {

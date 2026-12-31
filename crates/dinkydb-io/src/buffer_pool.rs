@@ -184,6 +184,47 @@ impl FrameBudget {
         }
     }
 
+    /// Sheds clean cached frames across all registered pools and unswizzles cold B+Tree nodes
+    /// down to 50% of `max_swizzled_nodes`. Invoked by the live memory stabilizer under RSS pressure.
+    pub fn shrink_clean_caches(&self) {
+        let live_pools: Vec<Arc<BufferPool>> = {
+            let mut guard = self.pools.lock().unwrap();
+            let mut out = Vec::with_capacity(guard.len());
+            guard.retain(|w| match w.upgrade() {
+                Some(arc) => {
+                    out.push(arc);
+                    true
+                }
+                None => false,
+            });
+            out
+        };
+        for pool in &live_pools {
+            pool.drop_clean_cache();
+        }
+
+        let caches: Vec<Arc<dyn SwizzledNodeCache>> = {
+            let mut guard = self.swizzled_caches.lock().unwrap();
+            let mut live = Vec::with_capacity(guard.len());
+            guard.retain(|w| match w.upgrade() {
+                Some(arc) => {
+                    live.push(arc);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        let target = (self.max_swizzled_nodes / 2).max(16);
+        for cache in &caches {
+            if self.swizzled_nodes() <= target {
+                break;
+            }
+            let need = self.swizzled_nodes().saturating_sub(target).clamp(4, 64);
+            let _ = cache.evict_clean_nodes(need);
+        }
+    }
+
     /// Reserves 1 page frame slot from the global budget, evicting a CLOCK victim from one of
     /// the registered pools if `cached_pages >= total_capacity_pages`.
     fn acquire_frame_permit(&self) -> Result<(), IoError> {
@@ -221,7 +262,27 @@ impl FrameBudget {
 
             let n = live_pools.len();
             let start = self.evict_rr.fetch_add(1, Ordering::Relaxed);
-            // Pass 0: non-blocking try_lock to avoid waiting on an actively evicting sibling pool.
+            // Multi-DB fair-share soft floor: protect each tenant's hot root/index pages from
+            // being 100% wiped out by a single noisy-neighbor full-table scan.
+            let fair_floor = if n > 1 {
+                (self.total_capacity_pages / (n * 2).max(4)).max(8)
+            } else {
+                0
+            };
+
+            // Pass 0: non-blocking try_lock preferring pools above their fair-share floor.
+            for offset in 0..n {
+                let pool = &live_pools[start.wrapping_add(offset) % n];
+                if fair_floor > 0 && pool.resident_count() <= fair_floor {
+                    continue;
+                }
+                if pool.evict_one_for_budget(false)? {
+                    self.evict_rr
+                        .store(start.wrapping_add(offset + 1), Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+            // Pass 1: non-blocking try_lock over any pool (if all pools are at/below floor).
             for offset in 0..n {
                 let pool = &live_pools[start.wrapping_add(offset) % n];
                 if pool.evict_one_for_budget(false)? {
@@ -230,7 +291,7 @@ impl FrameBudget {
                     return Ok(());
                 }
             }
-            // Pass 1: blocking lock guarantee.
+            // Pass 2: blocking lock guarantee.
             for offset in 0..n {
                 let pool = &live_pools[start.wrapping_add(offset) % n];
                 if pool.evict_one_for_budget(true)? {
@@ -837,6 +898,11 @@ impl BufferPool {
             }
         }
         self.budget.release_frame_permits(released);
+    }
+
+    #[inline]
+    fn resident_count(&self) -> usize {
+        self.page_table.read().unwrap().len()
     }
 
     pub fn stats(&self) -> BufferPoolStats {
