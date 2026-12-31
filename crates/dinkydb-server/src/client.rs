@@ -6,7 +6,7 @@
 //! [`ToDinkyParam`] / [`crate::dinky_params!`] zero-interpolation parameter binding.
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::ops::{Deref, DerefMut};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -59,6 +59,27 @@ impl ClientStream {
                 s.set_write_timeout(timeout)
             }
         }
+    }
+
+    fn shutdown_both(&self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(Shutdown::Both),
+            Self::Tcp(s) => s.shutdown(Shutdown::Both),
+        }
+    }
+}
+
+/// Thread-safe handle that immediately unblocks an in-flight synchronous [`DinkyClient`] call
+/// by shutting down the underlying TCP or Unix-domain socket from another thread/task.
+pub struct DinkyCancelHandle {
+    stream: ClientStream,
+}
+
+impl DinkyCancelHandle {
+    /// Immediately interrupts any blocked read/write on the paired [`DinkyClient`].
+    pub fn cancel(&self) {
+        let _ = self.stream.shutdown_both();
     }
 }
 
@@ -543,6 +564,14 @@ impl DinkyClient {
     /// Sets read and write socket timeouts for this client connection.
     pub fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.reader.get_ref().set_timeouts(timeout)
+    }
+
+    /// Creates a cross-thread cancellation handle capable of immediately unblocking an in-flight
+    /// synchronous RPC call by shutting down the underlying socket.
+    pub fn cancel_handle(&self) -> io::Result<DinkyCancelHandle> {
+        Ok(DinkyCancelHandle {
+            stream: self.reader.get_ref().try_clone()?,
+        })
     }
 
     /// Returns the currently selected database name on this connection, if any.

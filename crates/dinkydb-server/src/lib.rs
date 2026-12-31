@@ -23,8 +23,9 @@ use dinkydb::{CoreError, TxError};
 use thiserror::Error;
 
 pub use client::{
-    DinkyClient, DinkyPool, DinkyPoolConfig, PooledDinkyClient, SqlExecOutcome, SqlRow, SqlRows,
-    ToDinkyParam, DEFAULT_DINKY_RPC_PORT, DEFAULT_DINKY_RPC_SOCKET, DEFAULT_DINKY_UNIX_SOCKET,
+    DinkyCancelHandle, DinkyClient, DinkyPool, DinkyPoolConfig, PooledDinkyClient, SqlExecOutcome,
+    SqlRow, SqlRows, ToDinkyParam, DEFAULT_DINKY_RPC_PORT, DEFAULT_DINKY_RPC_SOCKET,
+    DEFAULT_DINKY_UNIX_SOCKET,
 };
 #[cfg(feature = "legacy-file-import")]
 pub use legacy_file_import::{convert_from_legacy_file, convert_to_legacy_file, MigrationReport};

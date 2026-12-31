@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use dinkydb::{decode_row, Database, DinkyConfig, ExecResult, IsolationMode, NamedProfile};
 use dinkydb_server::{
-    DatabaseInfo, DinkyClient, FleetServerStatus, ServerError, SqlResponse, DEFAULT_DINKY_RPC_PORT,
+    DatabaseInfo, DinkyCancelHandle, DinkyClient, FleetServerStatus, ServerError, SqlResponse,
+    DEFAULT_DINKY_RPC_PORT,
 };
 use dinkydb_sql::{parse_one, Statement, TableConstraint};
 use thiserror::Error;
@@ -217,6 +218,22 @@ impl ShellBackend {
     /// Returns `true` when connected to a remote `dinky serve` daemon.
     pub const fn is_remote(&self) -> bool {
         matches!(self, Self::Remote { .. })
+    }
+
+    /// Returns a cross-thread cancellation handle for interrupting an in-flight remote RPC call.
+    pub fn cancel_handle(&self) -> Option<DinkyCancelHandle> {
+        match self {
+            Self::Remote { client, .. } => client.cancel_handle().ok(),
+            Self::Local { .. } => None,
+        }
+    }
+
+    /// Swaps the underlying remote [`DinkyClient`] (e.g., after cancelling a slow query and
+    /// reconnecting cleanly to the same server/database).
+    pub fn replace_remote_client(&mut self, new_client: DinkyClient) {
+        if let Self::Remote { client, .. } = self {
+            *client = new_client;
+        }
     }
 
     /// Switches active database on remote servers.
