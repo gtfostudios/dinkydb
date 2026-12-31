@@ -20,7 +20,7 @@ flash_nowa_packing = true
 buffer_pool_mib = 128
 # Per-query external spill threshold in MiB (auto-scaled when [auto_tune] is enabled)
 work_mem_mib = 16
-# Promote hot skewed records into the in-memory top tier (2-Tree)
+# Reserved / currently ignored in DinkyConfig::from_toml_str (accepted for forward compatibility)
 hot_record_tier_mib = 16
 
 [auto_tune]

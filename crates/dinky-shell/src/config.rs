@@ -1,6 +1,6 @@
-//! TOML v1.1 client configuration (`~/.config/dinky/client.toml`) with 4-tier precedence
-//! (`CLI flags > DINKY_* env > TOML > defaults`), named connection profiles (`@name`),
-//! secret file resolution, and fail-closed validation via `gtfo-config`.
+//! TOML v1.1 client configuration (`~/.config/dinky-client/dinky-client.toml`) with 4-tier
+//! precedence (`CLI flags > DINKY_* env > TOML > defaults`), named connection profiles (`@name`),
+//! secret file resolution, and fail-closed validation via `dinkydb-config`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -3355,7 +3355,7 @@ unsafe extern "C" fn zm_info_dinkydb(_zend_module: *mut zend_module_entry) {
         php_info_print_table_row(
             2,
             c"Native Engines".as_ptr(),
-            c"gtfo-math (W-TinyLFU + BinaryFuse8 + SplitMix64), gtfo-sec (BLAKE3), gtfo-net (CIDR guard), jarrah-json (SIMD Tape + JCS), Linux memfd zero-copy"
+            c"dinkydb-math (W-TinyLFU + BinaryFuse8 + SplitMix64), dinkydb-sec (BLAKE3), dinkydb-net (CIDR guard), dinkydb-json-tape (SIMD Tape + JCS), Linux memfd zero-copy"
                 .as_ptr(),
         );
         php_info_print_table_end();
