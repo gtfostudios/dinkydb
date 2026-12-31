@@ -33,6 +33,15 @@ The CLI uses zero external argument parser crates (`clap`-free hand-rolled parsi
 | `explain` | `dinky explain (<file> \| -h -D) "<SQL>" [--analyze] [--json \| --ai] [--top <N>]` | Physical query plan | `--top 25` | `--analyze`, `--ai`, `--json` |
 | `schema` | `dinky schema (<file> \| -h -D) [TABLE] [--ddl] [--json \| --ai] [--top <N>]` | Schema AST + BLAKE3 hash | `--top 25` | `--ddl`, `--ai`, `--json` |
 | `recover` | `dinky recover <damaged.dinky> <rescued.dinky> [--force] [--json \| --ai]` | BLAKE3 page salvage + WAL | safe copy | `--force`, `--ai`, `--json` |
+| `patch` | `dinky patch <create\|inspect\|apply> ... [--json \| --ai] [--top <N>]` | Authenticated `DKPATCH1` delta | BLAKE3 verified | `--table`, `-o`, `--force`, `--dry-run`, `--ai` |
+| `sync` | `dinky sync <src.dinky> <dst.dinky> [--table <T>] [--no-catalog] [--dry-run] [--json \| --ai] [--top <N>]` | O(diff) Prolly delta sync | all tables + catalog | `--table`, `--no-catalog`, `--dry-run`, `--ai` |
+| `pax` | `dinky pax <compact\|inspect> <path.dinky> [TABLE] [--out <seg.pax>] [--live] [--json \| --ai] [--top <N>]` | Cold PAX compaction & inspect | `_dinky_pax` | `--out`, `--live`, `--ai`, `--json` |
+| `branch` | `dinky branch <list\|commit\|create\|log\|diff\|checkout\|merge> <path.dinky> ... [--json \| --ai] [--top <N>]` | Persistent Prolly branching | `main` | `--table`, `--from`, `--into`, `--checkout`, `--ai` |
+| `search` | `dinky search <path.dinky> <TABLE> [--bm25 <q>] [--vector "[...]"] [--top-k <K>] [--rrf-k <F>] [--json \| --ai] [--top <N>]` | BM25/Vamana/RRF hybrid search | `--top-k 10`, `--rrf-k 60` | `--bm25`, `--vector`, `--column`, `--vec-column`, `--ai` |
+| `index` | `dinky index <list\|stats\|rebuild> <path.dinky> [name_or_table] [--json \| --ai] [--top <N>]` | Index inspection & rebuild | all indexes | `--ai`, `--json`, `--top` |
+| `live` | `dinky live <list\|inspect\|query> <path.dinky> [view] [--json \| --ai] [--top <N>]` | Incremental Z-set live views | `--top 25` | `--ai`, `--json`, `--top` |
+| `json` | `dinky json <schema\|stats> <path.dinky> <TABLE> <COL> [--min-presence <0..1>] [--max-paths <N>] [--json \| --ai] [--top <N>]` | Auto-shredded JSONB stats | `0.10`, `512` | `--min-presence`, `--max-paths`, `--ai`, `--json` |
+| `migrate` | `dinky migrate <status\|up\|verify> (<file> \| -h -D) --dir <DIR> [--dry-run] [--json \| --ai] [--top <N>]` | BLAKE3 SQL migrations | `_dinky_migrations` | `--dir`, `--dry-run`, `--ai`, `--json` |
 | `backup` | `dinky backup (<src.dinky> <dst.dinky> \| -h -D <dst.dinky>) [--json \| --ai]` | Local/remote SI snapshot | compacted | `--ai`, `--json` |
 | `dump` | `dinky dump (<file> \| -h (-D \| --all-databases)) [--schema-only \| --data-only] [--table <T>] [--exclude-table <T>] [--where <E>] [--drop-table] [--if-not-exists] [--dry-run] [-o <out>] [--json \| --ai]` | Streaming SQL dump (`.zst`/`.gz`) | stdout | `--all-databases`, `--where`, `--dry-run`, `--ai` |
 | `restore` | `dinky restore (<file> \| -h -P -D \| -S -D) [--format sql\|csv\|tsv\|ndjson] [--table <T>] [--no-header] [--batch-size <N>] [--json \| --ai] <in \| ->` | Import SQL/CSV/TSV/NDJSON | alias `load` | `--format`, `--no-header`, `--batch-size`, `--ai` |
@@ -46,7 +55,7 @@ The CLI uses zero external argument parser crates (`clap`-free hand-rolled parsi
 | `convert` | `dinky convert <--from-sqlite \| --to-sqlite \| --from-wire> ... [--json \| --ai]` | Opt-in legacy importers | feature-gated | `--profile`, `--verify`, `--batch-size`, `--ai` |
 | `docs` | `dinky docs <list\|topic\|item\|search> [--kind <K>] [--ai \| --json] [--top <N>]` | Offline embedded reference | aliases `module`, `directive` | `--kind`, `--ai`, `--json`, `--top` |
 | `mcp` | `dinky mcp` | Read-only stdio JSON-RPC 2.0 | 8 read-only tools | stdio only |
-| `wrappers` | `dinkydump`, `dinkyrestore`, `dinkybackup`, `dinkyexport`, `dinkyadmin`, `dinkycheck`, `dinkytop`, `dinkybench`, `dinkydiff`, `dinkykb`, `dinkyd` | Multi-call `argv[0]` aliases | symlinks / `.cmd` shims | `argv[0]` |
+| `wrappers` | `dinkydump`, `dinkyrestore`, `dinkybackup`, `dinkyexport`, `dinkyadmin`, `dinkycheck`, `dinkytop`, `dinkybench`, `dinkydiff`, `dinkykb`, `dinkyd`, `dinkysync`, `dinkypax` | Multi-call `argv[0]` aliases | symlinks / `.cmd` shims | `argv[0]` |
 | `--ai` | 4-prefix wire grammar (`@`, `#`, `>`, `!err`) | Agent-readable TSV output | `--top 25`, cell cap `96` | `--ai`, `--top` |
 
 ## Concise Examples
@@ -153,6 +162,42 @@ dinky mcp
 
 `dinky recover <damaged.dinky> <rescued.dinky> [--force] [--json | --ai]`. Audits every page frame via BLAKE3, recovers intact tables cleanly or salvages raw `RowBTreeLeaf` pages when page 0 or inner pages are corrupt, replays valid sibling `.wal` batches while skipping torn tails, and atomically writes `<rescued.dinky>`.
 
+### `patch`
+
+`dinky patch <create <base.dinky> <target.dinky> --table <T> -o <out.dkpatch> | inspect <file.dkpatch> | apply <dst.dinky> --table <T> <file.dkpatch> [--force] [--dry-run]> [--json | --ai] [--top <N>]`. Creates, verifies, and applies BLAKE3-authenticated `DKPATCH1` Prolly delta patches with O(diff) subtree skipping.
+
+### `sync`
+
+`dinky sync <src.dinky> <dst.dinky> [--table <T>] [--include-catalog | --no-catalog] [--dry-run] [--json | --ai] [--top <N>]` (wrapper: `dinkysync`). Computes O(diff) Prolly deltas from `<src.dinky>` to `<dst.dinky>` across one table or all user tables plus `_dinky_catalog` and applies them atomically.
+
+### `pax`
+
+`dinky pax <compact <path.dinky> [TABLE] [--out <seg.pax>] | inspect (<path.dinky> [TABLE] | <seg.pax>) [--live]> [--json | --ai] [--top <N>]` (wrapper: `dinkypax`). Compacts SQL tables into 1024-row cold PAX columnar segments persisted in `_dinky_pax` (or standalone `.pax` files) and inspects per-column codecs (`AdaptiveInt`, `ALP`, `DICT-FSST`, `Bytes`), NULL bitmaps, BRIN ranges, Grafite filters, and PGM/RadixSpline learned indexes.
+
+### `branch`
+
+`dinky branch <list | commit | create | log | diff | checkout | merge> <path.dinky> ... [--json | --ai] [--top <N>]`. Persistent Git-like Prolly branching stored in `_dinky_branch_meta` and `_dinky_branch_chunks` with zero-copy structural sharing, O(diff) branch diffs, time-travel checkout, and 3-way merge conflict reporting.
+
+### `search`
+
+`dinky search <path.dinky> <TABLE> [--bm25 <query>] [--vector "[f32,...]"] [--column <col>] [--vec-column <col>] [--top-k <K>] [--rrf-k <F>] [--json | --ai] [--top <N>]`. Runs native Block-Max WAND BM25 lexical search, Vamana semantic vector search, or Reciprocal Rank Fusion hybrid search directly on a `.dinky` table.
+
+### `index`
+
+`dinky index <list | stats | rebuild> <path.dinky> [name_or_table] [--json | --ai] [--top <N>]`. Lists, profiles (`_dinky_idx_*` sizes, BM25 vocabulary/`avgdl`, Vamana dims, R-Tree counts), and rebuilds catalog indexes.
+
+### `live`
+
+`dinky live <list | inspect | query> <path.dinky> [view_name] [--json | --ai] [--top <N>]`. Inspects and queries incremental Z-set `CREATE LIVE VIEW` definitions directly through `QueryEngine`.
+
+### `json`
+
+`dinky json <schema | stats> <path.dinky> <TABLE> <COLUMN> [--min-presence <0..1>] [--max-paths <N>] [--json | --ai] [--top <N>]`. Discovers auto-promoted subcolumnar JSONB paths (`INT`, `FLOAT`, `BOOL`, `TEXT`) and measures compression ratios via `ShreddedJsonColumn`.
+
+### `migrate`
+
+`dinky migrate <status | up | verify> (<path.dinky> | -h <HOST> [-P <PORT>] -D <DB> | -S <SOCK> -D <DB>) [-p <PW>] --dir <migrations/> [--dry-run] [--json | --ai] [--top <N>]`. Applies and verifies lexicographically ordered `*.sql` migrations with BLAKE3-256 checksum drift detection in `_dinky_migrations`.
+
 ### `backup`
 
 `dinky backup (<src.dinky> <dst.dinky> | -h <HOST> [-P <PORT>] -D <DB> [-p <PW> | --password-file <PATH>] <dst.dinky> | -S <SOCK> -D <DB> <dst.dinky>) [--json | --ai]` (wrapper: `dinkybackup`). Streams tables from a local MVCC `Si` read-only snapshot or a live remote `DNKY` v2 server into compacted B+Trees, checkpoints, and atomically renames to `<dst.dinky>`.
@@ -183,7 +228,7 @@ dinky mcp
 
 ### `wrappers`
 
-Multi-call `argv[0]` companion aliases sharing the single `dinky` binary via Unix symlinks or Windows `.cmd` shims: `dinkydump` (`dump`), `dinkyrestore` (`restore`), `dinkybackup` (`backup`), `dinkyexport` (`export`), `dinkyadmin` (`admin`), `dinkycheck` (`check`), `dinkytop` (`top`), `dinkybench` (`bench`), `dinkydiff` (`diff`), `dinkykb` (`kb`), and `dinkyd` (`serve`).
+Multi-call `argv[0]` companion aliases sharing the single `dinky` binary via Unix symlinks or Windows `.cmd` shims: `dinkydump` (`dump`), `dinkyrestore` (`restore`), `dinkybackup` (`backup`), `dinkyexport` (`export`), `dinkyadmin` (`admin`), `dinkycheck` (`check`), `dinkytop` (`top`), `dinkybench` (`bench`), `dinkydiff` (`diff`), `dinkykb` (`kb`), `dinkyd` (`serve`), `dinkysync` (`sync`), and `dinkypax` (`pax`).
 
 ### `admin`
 

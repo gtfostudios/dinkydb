@@ -1,6 +1,6 @@
 # Companion Wrappers
 
-`dinkydb` ships one compiled `dinky` binary plus 11 multi-call companion commands (`dinkydump`, `dinkyrestore`, `dinkybackup`, `dinkyexport`, `dinkyadmin`, `dinkycheck`, `dinkytop`, `dinkybench`, `dinkydiff`, `dinkykb`, and `dinkyd`). They provide classic database command ergonomics on `PATH` with zero duplicated binary size and identical `--ai`, `--json`, and exit-code contracts.
+`dinkydb` ships one compiled `dinky` binary plus 13 multi-call companion commands (`dinkydump`, `dinkyrestore`, `dinkybackup`, `dinkyexport`, `dinkyadmin`, `dinkycheck`, `dinkytop`, `dinkybench`, `dinkydiff`, `dinkykb`, `dinkyd`, `dinkysync`, and `dinkypax`). They provide classic database command ergonomics on `PATH` with zero duplicated binary size and identical `--ai`, `--json`, and exit-code contracts.
 
 ## Common Examples
 
@@ -48,8 +48,10 @@ dinkydump --version
 | `dinkydiff` | `dinky diff` | `sqldiff` | BLAKE3 `ProllyTree` `O(diff)` schema and row diff |
 | `dinkykb` | `dinky kb` | Built-in KB engine | Persistent Markdown BM25 knowledge-base indexer and search |
 | `dinkyd` | `dinky serve` | `mysqld`, `postgres` | Multi-database SQL and `DNKY` v2 server daemon |
+| `dinkysync` | `dinky sync` | DinkyDB native | O(diff) BLAKE3 Prolly table and database delta synchronization |
+| `dinkypax` | `dinky pax` | DinkyDB native | Cold PAX columnar compaction and BRIN/Grafite/learned-index inspection |
 
-Subcommands without a top-level wrapper (`init`, `inspect`, `exec`, `explain`, `schema`, `recover`, `vacuum`, `analyze`, `wal`, `kms`, `config`, `ready`, `convert`, `docs`, `mcp`, `completions`) remain under `dinky <subcommand>` to keep `PATH` clean.
+Subcommands without a top-level wrapper (`init`, `inspect`, `exec`, `explain`, `schema`, `recover`, `patch`, `branch`, `search`, `index`, `live`, `json`, `migrate`, `vacuum`, `analyze`, `wal`, `kms`, `config`, `ready`, `convert`, `docs`, `mcp`, `completions`) remain under `dinky <subcommand>` to keep `PATH` clean.
 
 ## How Multi-Call Dispatch Works
 
@@ -68,7 +70,7 @@ On Linux, when `dinkyd` re-execs itself to clamp `MALLOC_ARENA_MAX`, it preserve
 
 ## Shell Completions
 
-`dinky completions <bash|zsh|fish|powershell>` generates tab completions for `dinky`, `dinky-client`, and all 11 companion wrappers:
+`dinky completions <bash|zsh|fish|powershell>` generates tab completions for `dinky`, `dinky-client`, and all 13 companion wrappers:
 
 ```sh
 dinky completions bash | sudo tee /etc/bash_completion.d/dinky >/dev/null
@@ -80,5 +82,6 @@ dinky completions fish > ~/.config/fish/completions/dinky.fish
 
 - [[dinky CLI|dinky-CLI]]
 - [[Dump, Restore, and Export|Dump-Restore-and-Export]]
+- [[Sync, Branching, and HTAP Tools|Sync-Branching-and-HTAP-Tools]]
 - [[Running dinky serve|Running-dinky-serve]]
 - [Full dinky CLI Reference](https://github.com/gtfostudios/dinkydb/blob/main/docs/reference/dinky-cli.md)

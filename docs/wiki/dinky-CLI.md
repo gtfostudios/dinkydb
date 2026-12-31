@@ -1,6 +1,6 @@
 # dinky
 
-The `dinky` binary handles database initialization, offline integrity checks, BLAKE3 recovery, schema inspection, query explanation, streaming dumps/exports, backups, config validation, KMS management, diffing, benchmarking, and running the `dinky serve` daemon. Eleven multi-call [[Companion Wrappers|Companion-Wrappers]] (`dinkydump`, `dinkyrestore`, `dinkybackup`, `dinkyexport`, `dinkyadmin`, `dinkycheck`, `dinkytop`, `dinkybench`, `dinkydiff`, `dinkykb`, `dinkyd`) share this same binary.
+The `dinky` binary handles database initialization, offline integrity checks, BLAKE3 recovery, schema inspection, query explanation, streaming dumps/exports, backups, Prolly delta sync/branching, PAX compaction, hybrid search, live views, JSONB shredding inspection, SQL migrations, config validation, KMS management, diffing, benchmarking, and running the `dinky serve` daemon. Thirteen multi-call [[Companion Wrappers|Companion-Wrappers]] (`dinkydump`, `dinkyrestore`, `dinkybackup`, `dinkyexport`, `dinkyadmin`, `dinkycheck`, `dinkytop`, `dinkybench`, `dinkydiff`, `dinkykb`, `dinkyd`, `dinkysync`, `dinkypax`) share this same binary.
 
 ## Synopsis
 
@@ -62,6 +62,15 @@ dinky config validate /etc/dinkydb/dinkydb.toml --ai
 | `inspect` | `<path.dinky> [--deep] [--json \| --ai] [--top <N>]` | Show header metadata, sizes, and optional per-table scan |
 | `check`, `verify` | `<path.dinky> [--json \| --ai] [--quiet] [--top <N>]` | Verify BLAKE3 page frames, superblock, WAL, and B+Trees |
 | `recover` | `<damaged.dinky> <rescued.dinky> [--force] [--json \| --ai]` | Salvage intact tables or raw BLAKE3 leaf pages plus valid WAL batches |
+| `patch` | `<create\|inspect\|apply> ... [--json \| --ai] [--top <N>]` | Create, inspect, and apply authenticated `DKPATCH1` Prolly delta patches |
+| `sync` | `<src.dinky> <dst.dinky> [--table <T>] [--no-catalog] [--dry-run] [--json \| --ai] [--top <N>]` | O(diff) BLAKE3 Prolly table/database delta sync (wrapper: `dinkysync`) |
+| `pax` | `<compact\|inspect> <path.dinky> [TABLE] [--out <seg.pax>] [--live] [--json \| --ai] [--top <N>]` | Compact SQL tables into cold PAX blocks and inspect codecs/indexes (wrapper: `dinkypax`) |
+| `branch` | `<list\|commit\|create\|log\|diff\|checkout\|merge> <path.dinky> ... [--json \| --ai] [--top <N>]` | Persistent content-addressed Prolly branching, time-travel checkout, and 3-way merge |
+| `search` | `<path.dinky> <TABLE> [--bm25 <q>] [--vector "[...]"] [--top-k <K>] [--rrf-k <F>] [--json \| --ai] [--top <N>]` | Native Block-Max WAND BM25, Vamana vector, and RRF hybrid search |
+| `index` | `<list\|stats\|rebuild> <path.dinky> [name_or_table] [--json \| --ai] [--top <N>]` | Inspect and rebuild `BTREE`, `VAMANA`, `BM25`, and `RTREE` indexes |
+| `live` | `<list\|inspect\|query> <path.dinky> [view] [--json \| --ai] [--top <N>]` | Inspect and query incremental Z-set `CREATE LIVE VIEW` definitions |
+| `json` | `<schema\|stats> <path.dinky> <TABLE> <COL> [--min-presence <0..1>] [--max-paths <N>] [--json \| --ai] [--top <N>]` | Discover auto-shredded JSONB subcolumns and compression ratios |
+| `migrate` | `<status\|up\|verify> (<path.dinky> \| -h <HOST> -D <DB>) --dir <DIR> [--dry-run] [--json \| --ai] [--top <N>]` | Run and verify BLAKE3-checksummed SQL migrations (`_dinky_migrations`) |
 | `vacuum` | `<path.dinky> [--into <dst.dinky>] [--json \| --ai]` | Two-phase compaction or snapshot copy |
 | `analyze` | `<path.dinky> [table] [--json \| --ai]` | Refresh `_dinky_stats` optimizer statistics |
 | `kms` | `<tpm-status\|status\|init\|rekey> ... [--json \| --ai]` | Manage 2-slot DKMS envelopes, TPM 2.0, and DEK rekey |
@@ -79,7 +88,7 @@ dinky config validate /etc/dinkydb/dinkydb.toml --ai
 | `serve` | `--data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--rpc-socket <PATH> \| --no-rpc-socket] [--rpc-tcp <HOST:PORT> \| --no-rpc-tcp] [--no-legacy-wire] [--auto-tune <mode>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--max-open-dbs <N>] [--idle-timeout <SECS>] [--idle-tx-timeout <SECS>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]` | Start the multi-database daemon (wrapper: `dinkyd`) |
 | `serve-rpc` | `<path.dinky> --socket <path.sock>` | Serve one database on a Unix socket |
 | `kb` | `[--source <DIR>]... [--index <kb.dinky>] [--ai] [--top <N>] <index\|search\|tags\|peek\|get\|refs\|stale\|status>` | Local knowledge-base indexer and search |
-| `completions` | `<bash\|zsh\|fish\|powershell>` | Generate shell completion scripts for `dinky`, `dinky-client`, and all 11 wrappers |
+| `completions` | `<bash\|zsh\|fish\|powershell>` | Generate shell completion scripts for `dinky`, `dinky-client`, and all 13 wrappers |
 | `convert` | `--from-legacy-file\|--to-legacy-file\|--from-wire ... [--json \| --ai]` (aliases `--from-sqlite`, `--to-sqlite`) | Optional compile-time legacy importers |
 | `docs` | `<list\|topic\|item\|search> [--kind <K>] [--ai \| --json] [--top <N>]` | Offline reference docs lookup embedded in binary |
 | `mcp` | None (stdio JSON-RPC 2.0) | Read-only stdio MCP server with 8 docs/config/SQL tools |
@@ -106,6 +115,7 @@ On Linux, `dinky serve` re-execs itself once with `MALLOC_ARENA_MAX` clamped to 
 
 - [[Companion Wrappers|Companion-Wrappers]]
 - [[Dump, Restore, and Export|Dump-Restore-and-Export]]
+- [[Sync, Branching, and HTAP Tools|Sync-Branching-and-HTAP-Tools]]
 - [[dinky-client|dinky-client]]
 - [[Running dinky serve|Running-dinky-serve]]
 - [[AI Docs and MCP|AI-Docs-and-MCP]]

@@ -13,7 +13,7 @@
 ## Compact Machine-Readable Indexes
 
 - [docs/ai/topics.tsv](topics.tsv): All 16 topics (6 tab-separated columns).
-- [docs/ai/items.tsv](items.tsv): All 546 documented items with syntax, scope, default, TOML/CLI key, and summary (7 tab-separated columns).
+- [docs/ai/items.tsv](items.tsv): All 555 documented items with syntax, scope, default, TOML/CLI key, and summary (7 tab-separated columns).
 - [README.md](../../README.md): Project overview, architecture, and workspace crate map.
 - [COMPATIBILITY.md](../../COMPATIBILITY.md): Native format policy and milestone compatibility matrix.
 - [docs/reference/README.md](../reference/README.md): Full human-readable Layer-2 reference index.
@@ -56,7 +56,7 @@
 
 ### CLI and Interactive Shell
 
-- [dinky-cli](reference/dinky-cli.txt) ([full markdown](../reference/dinky-cli.md)): Command-line database administration, query, migration, knowledge-base, server daemon, offline documentation, and MCP stdio server binary (`dinky`) plus multi-call companion wrappers (`dinkydump`, `dinkyadmin`, `dinkyd`, etc.).
+- [dinky-cli](reference/dinky-cli.txt) ([full markdown](../reference/dinky-cli.md)): Command-line database administration, query, migration, Prolly sync/branching, PAX columnar, hybrid search, live views, JSONB, knowledge-base, server daemon, offline documentation, and MCP stdio server binary (`dinky`) plus 13 multi-call companion wrappers (`dinkydump`, `dinkysync`, `dinkypax`, `dinkyadmin`, `dinkyd`, etc.).
 - [dinky-shell-client](reference/dinky-shell-client.txt) ([full markdown](../reference/dinky-shell-client.md)): Cross-platform `dinky-client` binary and shared `dinky-shell` VT100/ANSI SQL REPL engine supporting remote `DNKY` v2 servers, local `.dinky` files, TOML v1.1 profiles, backslash meta-commands, and 8 output formats.
 
 ### Language APIs and Bindings

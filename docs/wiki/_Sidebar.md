@@ -7,6 +7,7 @@
 - [[dinky CLI|dinky-CLI]]
 - [[Companion Wrappers|Companion-Wrappers]]
 - [[Dump, Restore, and Export|Dump-Restore-and-Export]]
+- [[Sync, Branching, and HTAP Tools|Sync-Branching-and-HTAP-Tools]]
 - [[dinky-client|dinky-client]]
 
 ### Operations
