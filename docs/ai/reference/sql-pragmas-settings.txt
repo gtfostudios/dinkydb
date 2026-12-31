@@ -1,0 +1,56 @@
+@topic name=sql-pragmas-settings kind=SQL feature=Built-in items=35
+#items[35/35]	item	syntax	scope	default	toml_key	summary
+PRAGMA	Unsupported (omitted by design)	SQL	N/A	`dinkydb.toml` / `ALTER DATABASE SET`	Intentionally omitted in `dinkydb-sql`.
+ALTER DATABASE SET work_mem_bytes	ALTER DATABASE SET work_mem_bytes = <int>	DB runtime	`16777216` (16 MiB)	memory.work_mem_mib	Sets the spill threshold in bytes for Grace hash join and external merge sort on the current `QueryEngine`.
+ALTER DATABASE SET <custom_key>	ALTER DATABASE SET <key> = <expr>	DB runtime	Unset	None	Stores an arbitrary key-value setting in `engine.db_settings` for the active database handle.
+SET CONSTRAINTS ALL DEFERRED	SET CONSTRAINTS ALL DEFERRED	Tx / Session	IMMEDIATE	None	Defers validation of `DEFERRABLE` foreign key constraints until `COMMIT`.
+SET CONSTRAINTS ALL IMMEDIATE	SET CONSTRAINTS ALL IMMEDIATE	Tx / Session	IMMEDIATE	None	Restores immediate per-statement checking of foreign key constraints.
+_dinky_catalog	Internal table (DDL, counters, triggers, live views)	Storage engine	Always present	dinky inspect --deep	Reserved internal storage table holding persisted DDL statements, `O(log N)` sequence/rowid counters (`rowid:<table>`), triggers, live view definitions, and Vamana/BM25/R-Tree index metadata.
+_dinky_stats	Internal table (`ANALYZE` table/column stats)	Storage engine	Created by `ANALYZE`	dinky analyze	Reserved internal storage table holding table and column statistics collected by `ANALYZE` for cost-based query optimization.
+USE	USE <db>	Wire SQL	default	DINKY_DB	Switches the active database for the current `dinkydb-server` session.
+CREATE DATABASE	CREATE DATABASE [IF NOT EXISTS] <db>	Wire SQL	None	None	Creates a new `.dinky` database under the server's data directory.
+CREATE SCHEMA	CREATE SCHEMA [IF NOT EXISTS] <db>	Wire SQL (alias)	None	None	Alias of `CREATE DATABASE`.
+DROP DATABASE	DROP DATABASE [IF EXISTS] <db>	Wire SQL	None	None	Deletes a `.dinky` database and clears the session handle if it was active.
+DROP SCHEMA	DROP SCHEMA [IF EXISTS] <db>	Wire SQL (alias)	None	None	Alias of `DROP DATABASE`.
+SHOW DATABASES	SHOW DATABASES	Wire SQL	None	None	Lists all databases available in the server's data directory.
+SHOW SCHEMAS	SHOW SCHEMAS	Wire SQL (alias)	None	None	Alias of `SHOW DATABASES`.
+SHOW TABLES	SHOW TABLES	Wire SQL	None	None	Lists user tables in the active database, excluding internal `_dinky_*` tables.
+SHOW FULL TABLES	SHOW FULL TABLES	Wire SQL	None	None	Lists user tables with a second `Table_type` column set to `BASE TABLE`.
+SHOW VARIABLES	SHOW [GLOBAL|SESSION] VARIABLES [LIKE '<pat>']	Wire SQL	16 variables	None	Returns 16 server/session variables (`version`, `version_comment`, `max_connections`, `buffer_pool_size`, `page_size`, `datadir`, `character_set_*`, `collation_*`, `max_allowed_packet`, `autocommit`, `transaction_isolation`, `time_zone`)...
+SHOW STATUS	SHOW [GLOBAL|SESSION] STATUS [LIKE '<pat>']	Wire SQL	16 counters	None	Returns 16 live counters (`Uptime`, `Threads_connected`, `Connections`, `Connection_errors_max_connections`, `Queries`, `Open_databases`, `Buffer_pool_pages_*`, `Buffer_pool_read_requests`, `Buffer_pool_reads`, `Buffer_pool_hits`, `Swizz...
+SHOW WARNINGS	SHOW WARNINGS	Wire SQL	Empty set	None	Returns an empty warnings result set (`Level`, `Code`, `Message`) for client compatibility.
+SHOW COLLATION	SHOW COLLATION	Wire SQL	utf8mb4_general_ci	None	Returns the advertised default collation row (`utf8mb4_general_ci`, `utf8mb4`, `45`, `Yes`).
+SHOW COLUMNS FROM	SHOW COLUMNS FROM|IN <table>	Wire SQL	None	None	Returns column metadata for a table in the active database (`FROM` or `IN` accepted).
+SHOW FIELDS FROM	SHOW FIELDS FROM|IN <table>	Wire SQL (alias)	None	None	Alias of `SHOW COLUMNS FROM`.
+DESCRIBE	DESCRIBE <table>	Wire SQL	None	None	Alias of `SHOW COLUMNS FROM`.
+DESC	DESC <table>	Wire SQL (alias)	None	None	Alias of `SHOW COLUMNS FROM`.
+INFORMATION_SCHEMA.TABLES	SELECT ... FROM INFORMATION_SCHEMA.TABLES	Wire SQL	Virtual table	None	Virtual introspection query rewritten internally to `__dinky_is_tables` to report tables across authorized `.dinky` databases.
+INFORMATION_SCHEMA.COLUMNS	SELECT ... FROM INFORMATION_SCHEMA.COLUMNS	Wire SQL	Virtual table	None	Virtual introspection query rewritten internally to `__dinky_is_columns` to report column definitions across authorized `.dinky` databases.
+VERSION()	SELECT VERSION()	Wire probe	8.4.0-dinkydb-<pkg>	None	Returns `DINKY_WIRE_HANDSHAKE_VERSION` (`8.4.0-dinkydb-<pkg_version>`).
+DATABASE()	SELECT DATABASE()	Wire probe	Active DB or `NULL`	None	Returns the active database name or `NULL` when none is selected.
+SCHEMA()	SELECT SCHEMA()	Wire probe	Active DB or `NULL`	None	Alias of `DATABASE()`.
+LAST_INSERT_ID()	SELECT LAST_INSERT_ID()	Wire probe	Session counter	None	Returns the session's last auto-generated insert ID (including persisted `rowid:<table>` values for PK-less tables).
+ROW_COUNT()	SELECT ROW_COUNT()	Wire probe	Session affected rows	None	Returns the number of rows affected by the previous statement in the session.
+CONNECTION_ID()	SELECT CONNECTION_ID()	Wire probe	Session ID	None	Returns the numeric connection identifier for the current session.
+USER()	SELECT USER()	Wire probe	<user>@localhost	None	Returns `<username>@localhost` for the authenticated session.
+CURRENT_USER()	SELECT CURRENT_USER()	Wire probe	<user>@localhost	None	Alias of `USER()`.
+@@<var>	SELECT @@[GLOBAL.|SESSION.]<var>	Wire probe	See reference	None	Evaluates system variable probes (`@@version`, `@@version_comment`, `@@max_connections`, `@@datadir`, `@@max_allowed_packet`, `@@autocommit`, `@@transaction_isolation`, `@@tx_isolation`, `@@sql_mode`, `@@character_set_*`, `@@collation_*`...
+
+@example
+-- Per-database runtime setting and deferrable constraints
+ALTER DATABASE SET work_mem_bytes = 33554432;
+SET CONSTRAINTS ALL DEFERRED;
+
+-- Wire-protocol database and metadata introspection
+CREATE DATABASE IF NOT EXISTS app;
+USE app;
+SHOW FULL TABLES;
+DESCRIBE events;
+SHOW STATUS LIKE 'Buffer_pool%';
+SELECT VERSION(), DATABASE(), LAST_INSERT_ID(), @@autocommit;
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES;
+
+@diagnostics
+- Run `SHOW STATUS` and `SHOW VARIABLES` on `dinkydb-server` for live buffer pool, swizzled B+Tree node, connection, and checkpoint metrics.
+- Run `dinky inspect <file> --ai --deep` to inspect internal tables (`_dinky_catalog`, `_dinky_stats`), page counts, and superblock metadata offline.
+- Run `dinky diff <a> <b> --ai` to compare two `.dinky` databases including catalog and statistics tables.

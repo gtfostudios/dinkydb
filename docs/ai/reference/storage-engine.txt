@@ -1,0 +1,41 @@
+@topic name=storage-engine kind=Storage feature=Built-in_(optional_feature_`io-uring`) items=18
+#items[18/18]	item	syntax	scope	default	toml_key	summary
+Superblock	`DINKYDB\0`, `FORMAT_VERSION = 1`, page 0	dinkydb-core	`epoch = 1`, `IsolationMode::Si`	None	Persisted on page 0 as a 64-byte payload inside a `PageKind::Superblock` frame: `DINKY_MAGIC` (`b"DINKYDB\0"`, 8B), `format_version` (`u16` LE, must equal `FORMAT_VERSION = 1`), `isolation` (`0` = `Si`, `1` = `Ssi`), 1 reserved byte, `pa...
+StorageIo	Trait: `page_size`, `read_page_raw`, `write_page_raw`, `sync_data`, `file_len`, `truncate_pages`, batch ops	dinkydb-io	None	None	`Send + Sync` block/page abstraction implemented by `PosixFileIo`, `IoUringFileIo`, and simulation disks.
+WalIo	Trait: `append`, `sync_data`, `read_all`, `truncate_to`, `truncate_zero`, `len_bytes`	dinkydb-io::wal_io	None	None	`Send + Sync` append-only WAL byte-stream abstraction (`crates/dinkydb-io/src/wal_io.rs`) implemented by `PosixWalIo` and simulator WAL backends.
+PosixFileIo	`open`, `open_read_only` (`pread`/`pwrite`, advisory `try_lock`)	dinkydb-io	Default portable backend	storage.io_engine = "posix"	Portable positioned I/O backend using `FileExt::read_at` / `write_all_at` on Unix and `seek_read` / `seek_write` on Windows, with zero `mmap`.
+IoUringFileIo	`IoUring::new(64)`, `O_DIRECT` + buffered fallback, `AlignedBuf` (`SECTOR_ALIGN = 4096`)	`dinkydb-io::uring` (`feature = "io-uring"`)	`SQPOLL` disabled	storage.io_engine = "io_uring_direct"	Linux-only backend compiled under `feature = "io-uring"` (`crates/dinkydb-io/src/uring.rs`), the sole module in `dinkydb-io` with `#[allow(unsafe_code)]`.
+open_best_io	(path, page_size, prefer_uring) -> Result<Arc<dyn StorageIo>, IoError>	dinkydb-io	Fallback to `PosixFileIo`	storage.io_engine = "auto"	Attempts `IoUringFileIo::open` on Linux when `prefer_uring` is `true` and `feature = "io-uring"` is enabled, preserving `WouldBlock` lock errors (never silently bypassing single-writer locking), and falling back to `PosixFileIo::open` if...
+BufferPool	Fixed-capacity CLOCK pool, `BufferPoolStats`, `PageData`	dinkydb-io::buffer_pool	Min 16 frames	memory.buffer_pool_mib	Fixed-capacity user-space page cache with CLOCK cooling eviction, `OlcVersion`-protected frame slots, and mandatory BLAKE3 verification on disk read/write.
+FrameBudget	Shared raw frame + `SwizzledNodeCache` budget (`5/8` raw, `3/8` swizzled via autotune)	dinkydb-io::buffer_pool	max_swizzled = (cap / 4).max(32)	memory.buffer_pool_mib	Process-wide coordinator bounding combined raw page frames and decoded swizzled B+Tree nodes across sibling `BufferPool` instances (`SwizzledNodeCache::evict_clean_nodes`).
+`encode_page_frame` / `verify_page_frame`	40B header + 128-bit BLAKE3 tag bound to `(page_id, epoch, body)`	dinkydb-io	DEFAULT_PAGE_SIZE = 16384	storage.verify_checksums_on_read	Every framed page begins with `PAGE_HEADER_LEN = 40` bytes: `[blake3_tag: 16B][page_id: u64][epoch: u64][kind: u8][flags: u8][reserved: u16][payload_len: u32]`.
+PageKind	`Superblock=1`, `RowBTreeLeaf=2`, `RowBTreeInner=3`, `PaxColumnar=4`, `BlobExtent=5`, `BrinSummary=6`, `FreeList=7`	dinkydb-io	None	None	`#[repr(u8)]` tag identifying page contents inside `.dinky`: `Superblock = 1`, `RowBTreeLeaf = 2`, `RowBTreeInner = 3`, `PaxColumnar = 4`, `BlobExtent = 5`, `BrinSummary = 6`, `FreeList = 7`.
+OlcVersion	`#[repr(align(64))]` atomic word (bit 0 lock, bit 1 obsolete, step 4)	dinkydb-io	0	None	64-byte cache-line-aligned (`#[repr(align(64))]`) Optimistic Lock Coupling version word (`AtomicU64`).
+BTree	Heads/Hints B+Tree, `LeafValue`, `key_head`, `shortest_separator`, `INLINE_VALUE_THRESHOLD = 1024`	dinkydb-core::btree	`HINT_COUNT = 16`, `AHI_MAX_ENTRIES = 2048`	None	Persistent swizzled B+Tree (`crates/dinkydb-core/src/btree.rs`) with `Arc<RwLock<CachedNode>>` node caching bounded per-tree (`16..=1024`, capped by `pool.max_swizzled_nodes()`) and globally by `FrameBudget`.
+bulk	`BULK_FILL_PERCENT = 92`, `CHECKPOINT_BULK_THRESHOLD = 64`	dinkydb-core::bulk	92% leaf/inner fill	None	Bottom-up sorted bulk loader (`crates/dinkydb-core/src/bulk.rs`).
+`StorageEngine` / `Transaction`	Multi-writer MVCC, `Si`/`Ssi`, `RowLockKind`, `RowLockWait`, `TxError`	dinkydb-core::mvcc	`Si`, `conflict_retries = 4`	concurrency.isolation	True multi-writer MVCC engine (`crates/dinkydb-core/src/mvcc.rs`).
+GroupCommitWal	`DWAL` 41B header, `WalFrameKind`, `WalOp`, `encode_wal_frame`, `recover_wal_bytes`	dinkydb-core::wal	group_commit_window_us = 1000	concurrency.group_commit_window_us	BLAKE3-authenticated Write-Ahead Log (`crates/dinkydb-core/src/wal.rs`).
+`record` codec	`Value`, `MAX_DECIMAL_SCALE = 28`, `encode_row`, `decode_row`, `decode_row_projected`, key encoders	dinkydb-core::record	None	None	Strict typed binary row and key codec (`crates/dinkydb-core/src/record.rs`).
+spill	`TempSpillFile`, `estimate_row_bytes`, `external_merge_sort`, `grace_hash_join`	dinkydb-exec::spill	DEFAULT_WORK_MEM_BYTES = 16 MiB	memory.work_mem_mib	Spill-safe execution operators (`crates/dinkydb-exec/src/spill.rs`).
+optimizer	`LogicalPlan`, `PhysicalPlan`, `TableStats`, `ColumnStats`, `optimize_query`, `explain`, RPT `BinaryFuse8`	dinkydb-exec::optimizer	`HyperLogLog` NDV	None	Rule- and cost-based query optimizer (`crates/dinkydb-exec/src/optimizer.rs`).
+
+@example
+use dinkydb_core::{IsolationMode, Superblock};
+use dinkydb_io::{open_best_io, BufferPool, FrameBudget, DEFAULT_PAGE_SIZE};
+use std::path::Path;
+
+let io = open_best_io(Path::new("app.dinky"), DEFAULT_PAGE_SIZE, true)?;
+let sb = Superblock::new(DEFAULT_PAGE_SIZE as u32, IsolationMode::Si);
+sb.write_to(io.as_ref())?;
+
+let budget = FrameBudget::new(1024);
+let pool = BufferPool::with_shared_budget(io, 1024, budget)?;
+
+@diagnostics
+- Inspect `BufferPool::stats()` (`BufferPoolStats`) for cache hit ratio, misses, evictions, flushes, and resident frame count.
+- Inspect `GroupCommitWal::stats()` (`WalStats`) for `frames_written / sync_calls` group-commit coalescing efficiency.
+- Run `EXPLAIN <SQL>` via `dinky-client` to verify `PointGet`, index scans, PAX pushdown, and `[HashJoin + RPT BinaryFuse8]` plans.
+
+@deltas
+- `io-uring` requires Linux and enabling the optional `io-uring` Cargo feature; other platforms compile `PosixFileIo` only.
+- See also toml-config.md for runtime tuning knobs and pax-columnar.md for cold columnar compaction.

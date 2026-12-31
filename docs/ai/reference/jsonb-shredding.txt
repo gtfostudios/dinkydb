@@ -1,0 +1,46 @@
+@topic name=jsonb-shredding kind=HTAP feature=Built-in items=22
+#items[22/22]	item	syntax	scope	default	toml_key	summary
+ShreddedJsonColumn	ShreddedJsonColumn::from_json_docs(docs, config)	dinkydb_json	None	None	Columnar container holding auto-promoted typed subcolumns alongside a sparse variant overflow store.
+ShredConfig	pub struct ShredConfig { min_presence_ratio, max_depth, max_shredded_paths }	dinkydb_json	`0.10`, `64`, `512`	None	Controls auto-shredding promotion and parsing safety limits.
+ShredType	pub enum ShredType { Int, Float, Bool, Text }	dinkydb_json	None	None	Logical scalar type assigned to an auto-promoted subcolumn: `Int`, `Float`, `Bool`, or `Text`.
+MAX_DEPTH	pub const MAX_DEPTH: usize = 64	dinkydb_json	64	None	Constant equal to `64`, the hard nesting depth limit enforced during both JSON parsing and path extraction.
+JsonError	pub enum JsonError { Parse, MaxDepthExceeded, InvalidConfig }	dinkydb_json	None	None	Error enum returned by `dinkydb-json`: `Parse(dinkydb_json_tape::JsonError)`, `MaxDepthExceeded { max_depth }`, and `InvalidConfig(&'static str)`.
+filter_path_eq_text	col.filter_path_eq_text(path, target) -> Vec<u32>	ShreddedJsonColumn	None	None	Evaluates exact string equality on `path`, returning matching logical row IDs (`Vec<u32>`).
+filter_path_range_i64	col.filter_path_range_i64(path, lo, hi) -> Vec<u32>	ShreddedJsonColumn	None	None	Evaluates inclusive signed integer range `lo <= v <= hi` on `path`, using order-preserving sign-flip encoding (`encode_i64_flipped`) directly over compressed `AdaptiveIntBlock` chunks.
+filter_path_like_text	col.filter_path_like_text(path, pattern) -> Vec<u32>	ShreddedJsonColumn	None	None	Evaluates SQL `LIKE` pattern matching directly over compressed `DictFsstBlock` chunks via `CachedDictFsst::filter_like`.
+filter_contains	col.filter_contains(probe_json) -> Result<Vec<u32>, JsonError>	ShreddedJsonColumn	None	None	Evaluates JSON containment (`@>` semantics) for a `probe_json` document across both promoted subcolumns and sparse overflow entries, returning matching logical row IDs or `JsonError`.
+extract_path	col.extract_path(row_id, path) -> Option<Value>	ShreddedJsonColumn	None	None	Extracts a single scalar or JSON value at `path` for `row_id` as `Option<dinkydb_core::Value>`, using `PresenceIndex::rank_of` for `O(1)` dense lookup on shredded paths and falling back to the sparse store otherwise.
+reconstruct_doc	col.reconstruct_doc(row_id) -> String	ShreddedJsonColumn	None	None	Reconstructs the canonical RFC 8259 JSON string for `row_id` from typed subcolumns and the sparse overflow store.
+AdaptiveIntBlock codec	`encode_int_chunks` / `adaptive_int_get` / `adaptive_int_filter_range`	dinkydb_json::codec	SUBCOL_BLOCK_ROWS=1024	None	Internal codec adapter in `dinkydb_json::codec` wrapping `dinkydb_codec::columnar::AdaptiveIntBlock` (`FastLanesFor`, `FastLanesDelta`, `LeCo`, `Rle`).
+AlpBlock codec	`encode_float_chunks` / `alp_get`	dinkydb_json::codec	SUBCOL_BLOCK_ROWS=1024	None	Internal codec adapter wrapping `dinkydb_codec::columnar::alp::AlpBlock` (`Decimal` and `Rd`).
+CachedDictFsst codec	`CachedDictFsst::encode` / `filter_like` / `filter_eq`	dinkydb_json::codec	1-chunk read buffer	None	Chunked `DICT-FSST` string column holding a bounded 1-chunk read buffer (`Mutex<Option<(usize, Vec<String>)>>`) for sequential point reads.
+PresenceIndex	PresenceIndex::from_bitmap(total_rows, present)	dinkydb_json::codec	None	None	Pairs a run-optimized `RoaringBitmap` with a 1024-row block prefix array (`block_prefix: Vec<u32>`) to map `row_id <-> dense_idx` in `O(1)` time (at most 15 popcounts via `dinkydb_hw::popcnt_u64_slice`).
+dinkydb-json-tape	`Document`, `ParseOptions`, `ParsedNumber`, `TapeBuf`, `format_jcs_number`	Workspace crate	None	None	Workspace crate providing hardened zero-copy RFC 8259 tape parsing (`Document`, `ParseOptions`, `ParsedNumber`, `TapeBuf`, `ValueKind`, `ValueRef`) and canonical JCS float formatting (`format_jcs_number`).
+JSONB column type	CREATE TABLE t (payload JSONB);	SQL DDL (`dinkydb-sql`)	None	None	SQL column data type (`DataType::Jsonb`) storing validated JSON payloads compatible with JSON scalar functions and `@>` containment.
+JSON_EXTRACT	JSON_EXTRACT(doc, path)	SQL scalar (`dinkydb-exec`)	None	None	Two-argument SQL scalar function `JSON_EXTRACT(doc, path)` returning the extracted JSON value at `path`.
+JSON_UNQUOTE	JSON_UNQUOTE(json_val)	SQL scalar (`dinkydb-exec`)	None	None	One-argument SQL scalar function `JSON_UNQUOTE(json_val)` removing surrounding JSON quotes and unescaping string literals.
+JSON_CONTAINS	JSON_CONTAINS(doc, probe)	SQL scalar (`dinkydb-exec`)	None	None	Two-argument SQL scalar function `JSON_CONTAINS(doc, probe)` returning whether `doc` structurally contains `probe`.
+JSON_VALID	JSON_VALID(text)	SQL scalar (`dinkydb-exec`)	None	None	One-argument SQL scalar function `JSON_VALID(text)` returning true when `text` is syntactically valid RFC 8259 JSON.
+@> containment operator	doc @> '{"tier":"pro"}'	SQL binary op (`JsonContains`)	None	None	SQL binary operator (`BinaryOp::JsonContains`) checking whether the left JSON operand contains the right probe document.
+
+@example
+use dinkydb_json::{ShredConfig, ShreddedJsonColumn};
+
+let docs = [
+    r#"{"user":"ada","age":36,"plan":"pro"}"#,
+    r#"{"user":"grace","age":41,"plan":"free"}"#,
+];
+let col = ShreddedJsonColumn::from_json_docs(&docs, ShredConfig::default())?;
+let pros = col.filter_path_eq_text("plan", "pro");
+let thirties = col.filter_path_range_i64("age", 30, 39);
+let like_a = col.filter_path_like_text("user", "a%");
+let matches = col.filter_contains(r#"{"plan":"pro"}"#)?;
+
+@diagnostics
+- Call `ShreddedJsonColumn::shredded_paths()` to inspect which paths were promoted and their inferred `ShredType`.
+- Call `row_count()`, `raw_bytes()`, `encoded_bytes()`, and `compression_ratio()` to measure shredding effectiveness.
+- Use `JSON_VALID(col)` in SQL queries to audit raw text inputs prior to ingestion.
+
+@deltas
+- Compiled dependencies in `crates/dinkydb-json/Cargo.toml` use the vendored workspace crate `dinkydb_json_tape` for RFC 8259 parsing and JCS formatting.
+- Arrays, empty objects `{}`, and non-object root values are stored in the sparse overflow store as canonical `RawJson` strings rather than promoted to typed subcolumns.

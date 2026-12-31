@@ -1,0 +1,127 @@
+@topic name=sql-functions kind=SQL feature=Built-in_(optional_feature_`locale-icu`) items=101
+#items[101/101]	item	syntax	scope	default	toml_key	summary
+ABS	ABS(x)	Scalar	None	None	Returns the absolute value of `INT`, `FLOAT`, or `DECIMAL`, returning an error on signed integer overflow.
+BM25_MATCH	BM25_MATCH(text, query)	Scalar	None	None	Scores text relevance for a query string against a text value using BM25 tokenization.
+CEIL	CEIL(x)	Scalar	None	None	Returns the smallest integer value not less than the numeric argument.
+CEILING	CEILING(x)	Scalar (alias of `CEIL`)	None	None	Alias of `CEIL`.
+CHAR_LENGTH	CHAR_LENGTH(s)	Scalar (alias of `LENGTH`)	None	None	Alias of `LENGTH`, returning UTF-8 character count for `TEXT`.
+CHARACTER_LENGTH	CHARACTER_LENGTH(s)	Scalar (alias of `LENGTH`)	None	None	Alias of `LENGTH`, returning UTF-8 character count for `TEXT`.
+COALESCE	COALESCE(a, b, ...)	Scalar	None	None	Returns the first non-`NULL` argument from left to right, or `NULL` if all arguments are `NULL`.
+CONCAT	CONCAT(a, b, ...)	Scalar	None	None	Concatenates one or more values into `TEXT`, returning `NULL` if any argument is `NULL`.
+CRC32	CRC32(x)	Scalar	None	None	Computes the CRC-32 checksum of the input value.
+CURDATE	CURDATE()	Scalar	UTC date	None	Returns the current UTC date formatted as `YYYY-MM-DD`.
+CURRENT_DATE	CURRENT_DATE()	Scalar (alias of `CURDATE`)	UTC date	None	Alias of `CURDATE`.
+CURRENT_TIMESTAMP	CURRENT_TIMESTAMP()	Scalar (alias of `NOW`)	UTC epoch	None	Alias of `NOW`, returning the current UTC Unix timestamp in seconds.
+DATE	DATE(ts)	Scalar	None	None	Extracts the UTC date string (`YYYY-MM-DD`) from a timestamp or date value.
+DATE_ADD	DATE_ADD(ts, interval)	Scalar	None	None	Adds a time interval (seconds or internal `__INTERVAL_MONTHS` month/year marker) to a timestamp value.
+DATE_FORMAT	DATE_FORMAT(ts, fmt)	Scalar	None	None	Formats a timestamp using format specifiers.
+DATE_SUB	DATE_SUB(ts, interval)	Scalar	None	None	Subtracts a time interval (seconds or internal `__INTERVAL_MONTHS` month/year marker) from a timestamp value.
+DATEDIFF	DATEDIFF(a, b)	Scalar	None	None	Returns the integer day difference between two date or timestamp values.
+DAY	DAY(ts)	Scalar	None	None	Extracts the day of month (`1..=31`) from a date or timestamp value.
+DAYOFMONTH	DAYOFMONTH(ts)	Scalar (alias of `DAY`)	None	None	Alias of `DAY`.
+DAYOFWEEK	DAYOFWEEK(ts)	Scalar	None	None	Extracts the day-of-week index from a date or timestamp value.
+FIELD	FIELD(val, v1, v2, ...)	Scalar	None	None	Returns the 1-based position of the first argument in the remaining argument list, or `0` if not found or `NULL`.
+FIND_IN_SET	FIND_IN_SET(needle, csv)	Scalar	None	None	Returns the 1-based position of `needle` inside a comma-separated string, or `0` if absent.
+FLOOR	FLOOR(x)	Scalar	None	None	Returns the largest integer value not greater than the numeric argument.
+FROM_UNIXTIME	FROM_UNIXTIME(secs)	Scalar	None	None	Converts a Unix timestamp in seconds to a formatted UTC timestamp value.
+GREATEST	GREATEST(a, b, ...)	Scalar	None	None	Returns the largest argument using SQL comparison ordering, or `NULL` if any argument is `NULL`.
+HEX	HEX(x)	Scalar	None	None	Encodes an integer, blob, or text value as uppercase hexadecimal `TEXT`.
+HOUR	HOUR(ts)	Scalar	None	None	Extracts the hour (`0..=23`) from a timestamp value.
+IF	IF(cond, then_val, else_val)	Scalar	None	None	Evaluates `then_val` when `cond` is truthy, otherwise evaluates `else_val`.
+IFNULL	IFNULL(a, b, ...)	Scalar (alias of `COALESCE`)	None	None	Alias of `COALESCE` in `expr.rs`.
+INSTR	INSTR(haystack, needle)	Scalar	None	None	Returns the 1-based character position of `needle` inside `haystack`, or `0` if not found.
+JSON_CONTAINS	JSON_CONTAINS(doc, candidate)	Scalar	None	None	Returns whether the JSON document contains the candidate JSON value.
+JSON_EXTRACT	JSON_EXTRACT(doc, path)	Scalar	None	None	Extracts a value from a `JSONB` or JSON `TEXT` value at the given JSON path.
+JSON_UNQUOTE	JSON_UNQUOTE(val)	Scalar	None	None	Removes surrounding JSON quotes from a JSON string value.
+JSON_VALID	JSON_VALID(val)	Scalar	None	None	Returns whether the argument is valid JSON.
+LEAST	LEAST(a, b, ...)	Scalar	None	None	Returns the smallest argument using SQL comparison ordering, or `NULL` if any argument is `NULL`.
+LEFT	LEFT(s, n)	Scalar	None	None	Returns the first `n` characters of a string.
+LENGTH	LENGTH(x)	Scalar	None	None	Returns character count for `TEXT` and byte length for `BLOB`.
+LOCATE	LOCATE(needle, haystack [, pos])	Scalar	pos = 1	None	Returns the 1-based character position of `needle` in `haystack`, optionally starting at `pos`.
+LOWER	LOWER(s)	Scalar	None	None	Converts `TEXT` to lowercase.
+LPAD	LPAD(s, len, pad)	Scalar	None	None	Left-pads a string to `len` characters using repeating `pad` characters; truncates if already longer.
+MD5	MD5(x)	Scalar	None	None	Returns the MD5 hex digest of the argument.
+MINUTE	MINUTE(ts)	Scalar	None	None	Extracts the minute (`0..=59`) from a timestamp value.
+MONTH	MONTH(ts)	Scalar	None	None	Extracts the month (`1..=12`) from a date or timestamp value.
+NOW	NOW()	Scalar	UTC epoch	None	Returns the current UTC Unix timestamp as `Value::Timestamp`.
+NULLIF	NULLIF(a, b)	Scalar	None	None	Returns `NULL` when both arguments compare equal; otherwise returns the first argument.
+OCTET_LENGTH	OCTET_LENGTH(x)	Scalar	None	None	Returns byte length for `TEXT`, `BLOB`, or stringified values.
+REPLACE	REPLACE(s, from, to)	Scalar	None	None	Replaces all occurrences of `from` with `to` in `s`.
+RIGHT	RIGHT(s, n)	Scalar	None	None	Returns the last `n` characters of a string.
+ROUND	ROUND(x [, digits])	Scalar	digits = 0	None	Rounds `DECIMAL` (preserving exact arithmetic up to `MAX_DECIMAL_SCALE`) or `FLOAT` to `digits` decimal places.
+RPAD	RPAD(s, len, pad)	Scalar	None	None	Right-pads a string to `len` characters using repeating `pad` characters; truncates if already longer.
+SECOND	SECOND(ts)	Scalar	None	None	Extracts the second (`0..=59`) from a timestamp value.
+SUBSTR	SUBSTR(s, start [, len])	Scalar	To end	None	Returns a 1-based character substring of length `len` (or to the end of the string when omitted).
+SUBSTRING	SUBSTRING(s, start [, len])	Scalar (alias of `SUBSTR`)	To end	None	Alias of `SUBSTR`.
+SUBSTRING_INDEX	SUBSTRING_INDEX(s, delim, count)	Scalar	None	None	Returns the substring before the `count`-th occurrence of `delim` (or after when `count` is negative).
+TIMESTAMPADD	TIMESTAMPADD(unit, n, ts)	Scalar	None	None	Adds `n` units (`unit`) to a timestamp value.
+TIMESTAMPDIFF	TIMESTAMPDIFF(unit, a, b)	Scalar	None	None	Returns the difference between two timestamps expressed in `unit`.
+TRIM	TRIM(s)	Scalar	None	None	Removes leading and trailing whitespace from `TEXT`.
+TYPEOF	TYPEOF(x)	Scalar	None	None	Returns the lowercase runtime type name of a value (e.g.
+UNHEX	UNHEX(s)	Scalar	None	None	Decodes hexadecimal `TEXT` into a `BLOB`, left-padding odd-length input with `0` and returning `NULL` on invalid hex digits.
+UNIX_TIMESTAMP	UNIX_TIMESTAMP([ts])	Scalar	Now	None	Returns the current Unix timestamp in seconds when called with 0 arguments, or converts the argument to Unix seconds.
+UPPER	UPPER(s)	Scalar	None	None	Converts `TEXT` to uppercase.
+UTC_DATE	UTC_DATE()	Scalar (alias of `CURDATE`)	UTC date	None	Alias of `CURDATE`.
+UTC_TIMESTAMP	UTC_TIMESTAMP()	Scalar (alias of `NOW`)	UTC epoch	None	Alias of `NOW`.
+VEC_COSINE	VEC_COSINE(a, b)	Scalar	None	None	Computes cosine similarity between two `VECTOR` values.
+VEC_DIMS	VEC_DIMS(v)	Scalar	None	None	Returns the element dimension count of a `VECTOR` blob.
+VEC_DISTANCE_COSINE	VEC_DISTANCE_COSINE(a, b)	Scalar	None	None	Computes cosine distance (`1.0` minus cosine similarity) between two `VECTOR` values.
+VEC_DOT	VEC_DOT(a, b)	Scalar	None	None	Computes the dot product of two `VECTOR` values.
+VEC_FROMTEXT	VEC_FROMTEXT(s)	Scalar	None	None	Parses a JSON-style float array string (e.g.
+VEC_L2	VEC_L2(a, b)	Scalar	None	None	Computes Euclidean (`L2`) distance between two `VECTOR` values.
+VEC_L2_SQ	VEC_L2_SQ(a, b)	Scalar	None	None	Computes squared Euclidean (`L2^2`) distance between two `VECTOR` values.
+YEAR	YEAR(ts)	Scalar	None	None	Extracts the 4-digit year from a date or timestamp value.
+COUNT	COUNT(* | expr) [OVER (...)]	Aggregate / Window	None	None	Counts rows (`COUNT(*)`) or non-`NULL` values (`COUNT(expr)`), as an aggregate or window function.
+SUM	SUM(expr) [OVER (...)]	Aggregate / Window	None	None	Sums numeric values, as an aggregate or window function.
+AVG	AVG(expr) [OVER (...)]	Aggregate / Window	None	None	Computes the arithmetic mean of numeric values, as an aggregate or window function.
+MIN	MIN(expr) [OVER (...)]	Aggregate / Window	None	None	Returns the minimum non-`NULL` value, as an aggregate or window function.
+MAX	MAX(expr) [OVER (...)]	Aggregate / Window	None	None	Returns the maximum non-`NULL` value, as an aggregate or window function.
+GROUP_CONCAT	GROUP_CONCAT(expr [, sep])	Aggregate	sep = ','	None	Concatenates non-`NULL` values in a group using an optional second-argument literal separator (defaults to `","`).
+ROW_NUMBER	ROW_NUMBER() OVER (...)	Window	None	None	Assigns a unique sequential 1-based integer within each window partition.
+RANK	RANK() OVER (...)	Window	None	None	Assigns 1-based rank with gaps for peer ties inside a window partition.
+DENSE_RANK	DENSE_RANK() OVER (...)	Window	None	None	Assigns 1-based rank without gaps for peer ties inside a window partition.
+NTILE	NTILE(n) OVER (...)	Window	None	None	Distributes partition rows into `n` buckets numbered `1..=n`.
+PERCENT_RANK	PERCENT_RANK() OVER (...)	Window	None	None	Computes `(rank-1) / (partition_size-1)` within a window partition (`0.0` for single-row partitions).
+CUME_DIST	CUME_DIST() OVER (...)	Window	None	None	Computes the fraction of partition rows less than or equal to the current row's peer group.
+FIRST_VALUE	FIRST_VALUE(expr) OVER (...)	Window	None	None	Returns the first value in the active window frame.
+LAST_VALUE	LAST_VALUE(expr) OVER (...)	Window	None	None	Returns the last value in the active window frame.
+NTH_VALUE	NTH_VALUE(expr, n) OVER (...)	Window	None	None	Returns the 1-based `n`-th value in the active window frame, or `NULL` if out of range.
+LAG	LAG(expr [, offset [, default]]) OVER (...)	Window	`offset = 1`, `NULL`	None	Returns the value from `offset` rows before the current row (default `1`), or `default` (`NULL`) if out of bounds.
+LEAD	LEAD(expr [, offset [, default]]) OVER (...)	Window	`offset = 1`, `NULL`	None	Returns the value from `offset` rows after the current row (default `1`), or `default` (`NULL`) if out of bounds.
+ROWS|RANGE|GROUPS	<unit> BETWEEN <start> AND <end>	Window frame	`RANGE UNBOUNDED PRECEDING TO CURRENT ROW` when ordered	None	Defines the window frame using units `ROWS`, `RANGE`, or `GROUPS` and bounds `UNBOUNDED PRECEDING`, `<n> PRECEDING`, `CURRENT ROW`, `<n> FOLLOWING`, or `UNBOUNDED FOLLOWING`.
+`OR` / `AND` / `NOT`	`a OR b`, `a AND b`, `NOT a`	Logical ops	None	None	Three-valued SQL boolean logic operators (`BinaryOp::Or`, `BinaryOp::And`, `UnaryOp::Not`).
+`=` / `!=` / `<` / `<=` / `>` / `>=`	`a = b`, `a <> b`, `a < b`, ...	Comparison ops	None	None	Standard comparison operators (`BinaryOp::Eq`, `NotEq`, `Lt`, `LtEq`, `Gt`, `GtEq`).
+`+` / `-` / `*` / `/` / `%`	`a + b`, `-a`, `+a`, `a % b`	Arithmetic ops	None	None	Arithmetic binary operators (`Add`, `Sub`, `Mul`, `Div`, `Mod`) and unary sign operators (`UnaryOp::Neg`, `UnaryOp::Pos`).
+||	a || b	String concat op	None	None	String concatenation operator (`BinaryOp::Concat`).
+`->` / `->>` / `@>`	`doc->'k'`, `doc->>'k'`, `doc @> sub`	JSONB ops	None	None	JSONB operators for member/path lookup (`BinaryOp::JsonGet`), unquoted text extraction (`BinaryOp::JsonGetText`), and JSON containment (`BinaryOp::JsonContains`).
+LIKE	s LIKE pattern	Pattern op	None	None	Linear-time `O(n * m)` pattern matcher supporting `%` (0 or more chars) and `_` (1 char) with SIMD ASCII fast paths.
+BINARY	COLLATE BINARY	Collation	Default	None	Byte/code-point order string collation.
+NOCASE	COLLATE NOCASE	Collation	None	None	Case-insensitive ASCII/Unicode lowercase folding collation.
+RTRIM	COLLATE RTRIM	Collation	None	None	Compares strings ignoring trailing ASCII space (`' '`) characters.
+UNICODE	COLLATE UNICODE	Collation	Lowercase without `locale-icu`; UCA `und` with `locale-icu`	--features locale-icu	Uses lowercase Unicode comparison without `locale-icu`, and full ICU4X UCA root (`und`) collation when compiled with `--features locale-icu`.
+`UTF8MB4_*` / `LATIN1_*` / `ASCII_*`	COLLATE utf8mb4_general_ci	Collation alias	Maps `_BIN`/`_CS` to `BINARY`, `_CI` to `NOCASE`	None	Charset-prefixed collation aliases (`UTF8MB4_*`, `UTF8MB3_*`, `UTF8_*`, `LATIN1_*`, `ASCII_*`).
+CollationRegistry	engine.register_collation(name, fn)	Custom / ICU4X	None	--features locale-icu	Thread-safe registry accepting custom comparators via `QueryEngine::register_collation(name, cmp)` and caching compiled ICU4X BCP-47 collators when `--features locale-icu` is enabled.
+
+@example
+SELECT
+    UPPER(TRIM(name)) AS clean_name,
+    JSON_UNQUOTE(payload->'role') AS role,
+    VEC_COSINE(embedding, VEC_FROMTEXT('[0.1, 0.2, 0.3, 0.4]')) AS sim,
+    BM25_MATCH(body, 'acid mvcc') AS score,
+    SUM(amount) OVER (
+        PARTITION BY tenant_id
+        ORDER BY created_at
+        ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
+    ) AS rolling_total
+FROM items
+WHERE payload @> '{"active":true}'
+  AND name COLLATE NOCASE LIKE 'alpha%';
+
+@diagnostics
+- Use `SHOW COLLATION` over the `dinkydb-server` wire protocol to confirm the default advertised collation (`utf8mb4_general_ci`).
+- Use `EXPLAIN <query>` to verify whether collation normalization enables a secondary B+Tree index scan.
+
+@deltas
+- `ILIKE` is not implemented in `dinkydb-sql` or `dinkydb-exec`; use `LOWER(col) LIKE LOWER('pat')` or `COLLATE NOCASE` instead.
+- `IFNULL` accepts 1 or more arguments as an alias of `COALESCE` rather than strictly 2.
+- `GROUP_CONCAT` takes an optional literal separator as its second argument instead of MySQL's `SEPARATOR` keyword.

@@ -1,0 +1,34 @@
+@topic name=live-views-ivm kind=HTAP feature=Built-in items=13
+#items[13/13]	item	syntax	scope	default	toml_key	summary
+LiveViewEngine	LiveViewEngine::new()	dinkydb_ivm	empty	None	Registry and dispatcher coordinating single-table live views and 2-table join views.
+LiveViewDef	pub struct LiveViewDef { name, source_table, filter, group_by_cols, aggs }	dinkydb_ivm	None	None	Declarative definition of a single-table incremental live view: `name`, `source_table`, optional `filter: Option<RowFilter>`, `group_by_cols: Vec<usize>`, and `aggs: Vec<(String, AggSpec)>`.
+LiveJoinViewDef	pub struct LiveJoinViewDef { name, left_table, right_table, left_key_cols, right_key_cols, left_filter, right_filter }	dinkydb_ivm	None	None	Declarative definition of a 2-table incremental equi-join view specifying `name`, `left_table`, `right_table`, `left_key_cols`, `right_key_cols`, and optional `left_filter` / `right_filter`.
+LiveJoinView	LiveJoinView::new(def, left_initial, right_initial)	dinkydb_ivm	None	None	Materialized 2-table equi-join maintained via the bilinear Z-set identity partitioned by join key.
+AggSpec	pub enum AggSpec { CountAll, CountCol, SumInt, SumFloat, AvgFloat, Min, Max, CountWhereEq }	dinkydb_ivm::agg	None	None	Enum of supported incremental aggregates: `CountAll` (`COUNT(*)`), `CountCol(usize)`, `SumInt(usize)`, `SumFloat(usize)`, `AvgFloat(usize)`, `Min(usize)`, `Max(usize)`, and `CountWhereEq { col, target }`.
+AggState	AggState::new(spec: &AggSpec)	dinkydb_ivm::agg	None	None	Per-group incremental accumulator matching an `AggSpec`.
+RowFilter	pub enum RowFilter { Eq, Ne, Gt, Ge, Lt, Le, And, Or }	dinkydb_ivm::engine	None	None	Row-level predicate tree evaluated before grouping or joining: `Eq`, `Ne`, `Gt`, `Ge`, `Lt`, `Le`, `And`, and `Or`.
+ZSet	ZSet<K: Ord + Clone>	dinkydb_ivm::zset	empty	None	Finite `BTreeMap<K, i64>` mapping keys to nonzero signed multiplicity weights.
+OrderedValue	pub struct OrderedValue(pub Value)	dinkydb_ivm::agg	None	None	Wrapper around `dinkydb_core::Value` providing total deterministic ordering and consistent hashing.
+GroupKey	pub struct GroupKey(pub Vec<OrderedValue>)	dinkydb_ivm::agg	None	None	Ordered composite key `Vec<OrderedValue>` representing a group or tuple in a Z-set.
+IvmError	pub enum IvmError	dinkydb_ivm	None	None	Error enum returned by `dinkydb-ivm`: `ViewAlreadyExists`, `ViewNotFound`, `InvalidRetraction { view, column }`, `SpecStateMismatch`, and `WeightOverflow`.
+CREATE LIVE VIEW	CREATE LIVE VIEW name AS SELECT ... FROM tbl ...;	SQL DDL (`dinkydb-sql`, `dinkydb-exec`)	None	None	SQL DDL registering an incrementally maintained Z-set view (`Statement::CreateView` with `live = true`).
+DROP LIVE VIEW	DROP LIVE VIEW [IF EXISTS] name;	SQL DDL (`dinkydb-sql`, `dinkydb-exec`)	None	None	SQL DDL removing a registered live view (`Statement::DropView` with `live = true`).
+
+@example
+CREATE LIVE VIEW event_totals AS
+SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total
+FROM events
+GROUP BY tenant_id;
+
+SELECT tenant_id, cnt, total FROM event_totals;
+DROP LIVE VIEW IF EXISTS event_totals;
+
+@diagnostics
+- Call `LiveViewEngine::view_names()` to list registered single-table live views.
+- Call `LiveViewEngine::group_count(view_name)` to inspect active group cardinality.
+- Call `LiveViewEngine::view_def(view_name)` to inspect source table, filter, grouping columns, and aggregate specs.
+- Run `EXPLAIN SELECT ... FROM <live_view>` in SQL to verify execution routes to `[LiveView]`.
+
+@deltas
+- `crates/dinkydb-ivm/src/agg.rs` doc comment for `OrderedValue` omits `Decimal` from the rank list; in implementation (`rank_of`), `Decimal` shares rank `3` with `Float`.
+- SQL `CREATE LIVE VIEW` integrates single-table live views via `LiveViewEngine`; 2-table `LiveJoinView` is exposed through the Rust `dinkydb-ivm` API.

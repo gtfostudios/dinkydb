@@ -1,0 +1,54 @@
+@topic name=dinky-shell-client kind=CLI feature=Built-in items=39
+#items[39/39]	item	syntax	scope	default	toml_key	summary
+@profile	dinky-client @<name>	Select `[profiles.<name>]`	none	@profile	Positional argument prefixed with `@` selecting `[profiles.<name>]` from `dinky-client.toml`.
+--host	-h, --host <HOST[:PORT]>	Remote `DNKY` v2 host	127.0.0.1	`host`, `DINKY_HOST`	`-h, --host <HOST[:PORT]>`.
+--port	-P, --port <PORT>	Remote `DNKY` v2 TCP port	3466	`port`, `DINKY_PORT`	`-P, --port <PORT>`.
+--socket	-S, --socket <PATH>	Unix-domain RPC socket	auto-probe	`socket`, `DINKY_SOCKET`	`-S, --socket <PATH>`.
+--database	-D, --database, --db <DB>	Initial database	none	`database`, `DINKY_DB`	`-D, --database, --db <DB>`.
+--password	-p, --password <PW>	Server password	none	DINKY_PASSWORD	`-p, --password <PW>`.
+--password-file	--password-file <PATH>	Read password from file	none	`password_file`, `DINKY_PASSWORD_FILE`	Reads password from a secret file (mode `0600` recommended on Unix).
+--file	--file <PATH.dinky>	Embedded local file mode	none	profiles.<n>.file	`--file <PATH.dinky>` (or positional `*.dinky`).
+--config	--config <client.toml>	Explicit TOML v1.1 config	auto-discover	--config	Explicit path to a TOML v1.1 `dinky-client.toml` file.
+--execute	-e, --execute <SQL>	Non-interactive SQL/meta	none	`-e`, `--execute`	`-e, --execute <SQL>`.
+--script	-f, --script <FILE.sql>	Non-interactive SQL script	none	`-f`, `--script`	`-f, --script <FILE.sql>`.
+--format	--format <MODE>	Output format selector	`box` (`tsv` piped)	`format`, `DINKY_FORMAT`	Sets output mode (`box`, `ascii`, `expanded`, `csv`, `tsv`, `json`, `ndjson`, `ai`).
+--ai	--ai	Alias for `--format ai`	off	--ai	Alias for `--format ai`.
+--top	--top <N>	Row cap in `--ai` mode	`25` (`0` = all)	--top	Maximum rows rendered in `--ai` mode (`DEFAULT_AI_TOP = 25`; `0` disables capping).
+--no-color	--no-color	Disable ANSI colors	honors `NO_COLOR`	color	Disables ANSI colors.
+--no-timing	--no-timing	Hide query timing footer	off	timing	Suppresses the per-query elapsed time footer.
+--version	-V, --version	Print version and SIMD tier	None	`-V`, `--version`	`-V, --version`.
+--help	--help	Print CLI usage	None	--help	Prints usage text and exits `0`.
+dinky-client.toml	4-tier discovery	Config file	see Item Reference	--config	Discovered in 4-tier order (`CLI flags > DINKY_* env > TOML > defaults`):
+DINKY_* env vars	`DINKY_HOST`, `DINKY_PORT`, etc.	Environment overrides	None	env	Read by `ClientConfig::load` and `resolve_password`: `DINKY_HOST`, `DINKY_PORT`, `DINKY_SOCKET`, `DINKY_DB` (alias `DINKY_DATABASE`), `DINKY_PASSWORD`, `DINKY_PASSWORD_FILE`, `DINKY_FORMAT`, `DINKY_CONNECT_TIMEOUT_MS`, `DINKY_IO_TIMEOUT_...
+\?	\? | \h | \help	Show meta-command help	None	REPL	Aliases: `\h`, `\help`.
+\l	\l | \databases	List databases	None	REPL	Alias: `\databases`.
+\use	\use <db> | \c <db>	Switch active database	None	REPL	Alias: `\c <db>`.
+\dt	\dt [pattern]	List user tables	hides `_dinky_*`	REPL	`\dt [pattern]`.
+\d	\d <table>	Describe table schema	None	REPL	`\d <table>`.
+\x	\x	Toggle expanded vertical mode	off	REPL	Toggles between `Expanded` vertical record cards and `Box` (or `Ascii` on non-UTF-8 terminals).
+\format	\format [mode]	Show or change format	box	REPL	Displays or switches the active `OutputFormat`.
+\timing	\timing	Toggle timing footer	on	REPL	Toggles per-query elapsed timing display.
+\color	\color [on|off]	Toggle ANSI colors	on (TTY)	REPL	`\color [on|off]`.
+\status	\status	Server, SIMD, latency stats	None	REPL	Displays endpoint label, active database, client SIMD tier, session query count, client `ewma`/`p50`/`p95` latency, and remote `FleetServerStatus` telemetry.
+\explain	\explain <sql>	Show physical query plan	None	REPL	`\explain <sql>`.
+\i	\i <file.sql>	Execute SQL script file	blocked in gateway	REPL	`\i <file.sql>`.
+\o	\o [file]	Tee query output atomically	blocked in gateway	REPL	`\o [file]`.
+\export	\export <file> <SQL>	Export CSV/TSV/JSON/NDJSON	blocked in gateway	REPL	`\export <file.csv|tsv|json|ndjson> <SQL>`.
+\import	\import <table> <file>	Import CSV/TSV rows	blocked in gateway	REPL	`\import <table> <file.csv|tsv>`.
+\clear	\clear	Clear terminal screen	None	REPL	Clears the VT100/ANSI terminal screen.
+\q	\q | quit | exit	Exit REPL	None	REPL	Aliases: `quit`, `exit`, `quit;`, `exit;`.
+\G	<SQL>\G	Vertical expanded suffix	None	REPL	Appending `\G` instead of `;` renders that single statement in `Expanded` vertical format without toggling `\x`.
+OutputFormat	8 variants	box|ascii|expanded|csv|tsv|json|ndjson|ai	box	`--format`, `\format`	All 8 variants in `dinky-shell::format::OutputFormat`:
+
+@example
+dinky-client @local
+
+@diagnostics
+- `\status` displays live endpoint, SIMD tier, session latency (`ewma`/`p50`/`p95`), server uptime, buffer pool usage, connections, and open database count.
+- `dinky-client -V` reports the detected CPU SIMD tier.
+- `dinky-client --ai -e "\status"` outputs machine-readable status metrics.
+
+@deltas
+- `OutputFormat` has 8 variants (`Box`, `Ascii`, `Expanded`, `Csv`, `Tsv`, `Json`, `Ndjson`, `Ai`), not 9.
+- The module comment at the top of `crates/dinky-shell/src/config.rs` references `~/.config/dinky/client.toml`, while `discover_config_file("dinky-client", ...)` and `config/dinky-client.example.toml` actually resolve `dinky-client.toml` under `~/.config/dinky-client/` and `/etc/dinky-client/`.
+- See also: server-wire.md, wire-client.md, dinky-cli.md.

@@ -1,0 +1,45 @@
+@topic name=server-wire kind=Server feature=Built-in_(optional_features_`legacy-file-import`,_`legacy-wire-import`) items=21
+#items[21/21]	item	syntax	scope	default	toml_key	summary
+DinkySqlServer	DinkySqlServer::start(SqlServerConfig)	Multi-DB daemon (`dinky serve`)	None	dinky serve	Multi-database server started via `DinkySqlServer::start(config: SqlServerConfig)`.
+DinkyServer	DinkyServer::bind(socket_path, db)	Single-DB `0o600` Unix KV RPC	max 128 conns, 300s idle	dinky serve-rpc	Single-database Unix-domain socket RPC server bound with `DinkyServer::bind(socket_path, Arc<Database>)`.
+SqlServerConfig	struct with 20 fields	Daemon listener and memory config	see Item Reference	`dinky serve` flags	Configuration struct constructed via `SqlServerConfig::unix(data_dir, socket)` or `SqlServerConfig::tcp(data_dir, addr)`.
+DEFAULT_DINKY_PORT	pub const u16 = 3465	Legacy v10 SQL wire TCP port	3465	--tcp	`pub const DEFAULT_DINKY_PORT: u16 = 3465`.
+DEFAULT_DINKY_RPC_PORT	pub const u16 = 3466	Native `DNKY` v2 RPC TCP port	3466	--rpc-tcp	`pub const DEFAULT_DINKY_RPC_PORT: u16 = 3466`.
+DINKY_WIRE_HANDSHAKE_VERSION	pub const &str	`HandshakeV10` and `VERSION()` string	8.4.0-dinkydb-<ver>	None	`pub const DINKY_WIRE_HANDSHAKE_VERSION: &str` with format `8.4.0-dinkydb-<CARGO_PKG_VERSION>`.
+derive_sibling_rpc_socket	fn(&Path) -> PathBuf	Maps `<stem>.sock` to `<stem>-rpc.sock`	None	--rpc-socket	`pub fn derive_sibling_rpc_socket(sql_socket: &Path) -> PathBuf`.
+compute_native_password_token	fn(&str, &[u8; 20]) -> [u8; 20]	Challenge-response auth hash	None	--password	`pub fn compute_native_password_token(password: &str, scramble: &[u8; 20]) -> [u8; 20]`.
+FRAME_MAGIC	pub const &[u8; 4] = b"DNKY"	Wire frame prefix bytes	DNKY	None	4-byte wire header prefix `b"DNKY"`.
+FRAME_HEADER_LEN	pub const usize = 28	Fixed little-endian header size	`28` bytes	None	Fixed 28-byte little-endian header layout: `[magic: 4B "DNKY"][payload_len: u32][op: u8][flags: u8][reserved: u16][blake3_tag: 16B]`.
+MAX_FRAME_BYTES	pub const usize = 16 * 1024 * 1024	Hard payload allocation cap	16 MiB	None	Hard payload cap of `16 * 1024 * 1024` bytes (`16 MiB`).
+FRAME_FLAGS_NONE	pub const u8 = 0	Uncompressed frame flag	0	None	Value `0`.
+FRAME_FLAG_LZ4	pub const u8 = 0x01	Bomb-capped LZ4 payload flag	threshold `4096` B	None	Value `0x01`.
+Opcode	#[repr(u8)] pub enum	21 opcodes (`1..=19`, `128`, `129`)	None	None	`#[repr(u8)]` enum covering all 21 wire operations:
+ColumnarMorsel	struct { columns, row_count, lanes }	Column-oriented wire resultset	None	Opcode::ExecMorsel	Column-oriented payload returned by `ExecMorsel` (`Response::SqlMorsel`).
+MorselColumn	6 typed lane variants (`0..=5`)	Per-column morsel encoding	None	None	Six per-column wire lane encodings (internal lane tag bytes `0` to `5`):
+ServerStats	12 `u64` counters	Single-DB storage/WAL/pool snapshot	None	Opcode::Stats	12 little-endian `u64` counters (`96` wire bytes) returned by `Request::Stats`: `epoch`, `table_count`, `wal_frames_written`, `wal_sync_calls`, `wal_group_batches`, `wal_bytes_written`, `pool_hits`, `pool_misses`, `pool_evictions`, `pool...
+DatabaseInfo	6 metadata fields	Per-DB entry from `ListDatabases`	None	Opcode::ListDatabases	Per-database entry returned by `Request::ListDatabases`: `name`, `is_open`, `file_bytes`, `wal_bytes`, `table_count`, and `epoch`.
+FleetServerStatus	14 server health fields	Global daemon telemetry	None	Opcode::ServerStatus	Daemon-wide snapshot returned by `Request::ServerStatus`: `version`, `uptime_secs`, `buffer_pool_mib`, `cached_pages`, `capacity_pages`, `swizzled_nodes`, `max_swizzled_nodes`, `active_connections`, `max_connections`, `total_connections`...
+legacy-file-import	`convert_from_legacy_file`, `convert_to_legacy_file`	Optional Cargo feature	off	dinky convert --from-sqlite	Optional Cargo feature providing `convert_from_legacy_file`, `convert_to_legacy_file`, and `MigrationReport` (`tables`, `total_rows`, `source_bytes`, `dinky_bytes`).
+legacy-wire-import	import_from_legacy_wire	Optional Cargo feature	batch `512` rows	dinky convert --from-wire	Optional Cargo feature providing `import_from_legacy_wire`, `LegacyWireImportConfig`, `LegacyWireImportReport`, and `DEFAULT_WIRE_IMPORT_BATCH_SIZE` (`512`).
+
+@example
+dinky serve \
+  --data-dir /var/lib/dinkydb \
+  --socket /run/dinkydb/dinkydb.sock \
+  --tcp 127.0.0.1:3465 \
+  --rpc-tcp 127.0.0.1:3466 \
+  --auto-tune server \
+  --password-file /etc/dinkydb/server.pass
+
+@diagnostics
+- `dinky admin status --ai` queries `FleetServerStatus` over `DNKY` v2 (`Opcode::ServerStatus`).
+- `dinky admin databases --ai` lists every database file with open state, table count, file/WAL bytes, and epoch (`Opcode::ListDatabases`).
+- `dinky admin stats -D <db> --ai` returns `ServerStats` for one database (`Opcode::Stats`).
+- `dinky top` polls `FleetServerStatus` and per-database stats continuously or with `--once --ai`.
+- `dinky serve` prints resolved endpoints, effective buffer pool MiB, max connections, and the `AutoTunePlan` summary line to stdout at startup.
+
+@deltas
+- `ATTACH` / `DETACH` operations are not exposed for host filesystem mounting in the daemon wire server. Use `SelectDb` / `USE <db>` to switch between confined databases under `data_dir`.
+- Legacy v10 SQL wire (`3465`) exists for wire compatibility and can be disabled with `--no-legacy-wire`.
+- `dinky serve-rpc` uses `DinkyServer`, which does not handle multi-database SQL opcodes (`10..=19`); use `dinky serve` for SQL over `DNKY` v2.
+- See also: wire-client.md, dinky-cli.md, dinky-shell-client.md.

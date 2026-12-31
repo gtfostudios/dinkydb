@@ -1,0 +1,57 @@
+@topic name=wire-client kind=Server feature=Built-in items=25
+#items[25/25]	item	syntax	scope	default	toml_key	summary
+WorkerSession	WorkerSession::connect(endpoint, db, policy)	dinkydb-wire-client	plan cache `256`	None	Persistent per-worker `DNKY` v2 session.
+ClientPolicy	ClientPolicy::from_ini(...)	Socket/CIDR/SQL guard policy	`/run/dinkydb,/tmp`, loopback	None	Security and resource policy enforced before opening sockets or executing SQL.
+EndpointSpec	`Unix { .. }` | `Tcp { .. }`	Worker transport target	None	None	Endpoint union: `EndpointSpec::Unix { socket_path: PathBuf, timeout_ms: u64 }` or `EndpointSpec::Tcp { host: String, port: u16, token: Option<String>, timeout_ms: u64 }`.
+compile_sql_template	fn(&str) -> CompiledSqlTemplate	`:name` to `?` lexer	None	None	Single-pass `O(n)` SQL lexer that converts `:name` placeholders outside quotes and comments into positional `?` slots, preserving `'...'`, `"..."`, backticks, `--`, `#`, `/*...*/`, `::` casts, and `:=` assignments.
+bind_template_params	fn(&[ParamSlot], &[Value], &[(String, Value)])	Positional + named binding	None	None	Resolves both 0-indexed positional values, 1-indexed positional keys, and `:name` / `name` named parameters into the ordered `Vec<Value>` required by a `CompiledSqlTemplate`.
+CachedPlan	struct with `sql_hash`, `stmt_id`, `last_tick`	W-TinyLFU cache entry	None	None	Entry stored in the W-TinyLFU plan map: `sql_hash: u64`, `raw_sql: String`, `template: CompiledSqlTemplate`, `stmt_id: u32`, and `last_tick: u64`.
+MorselOutcome	`Morsel(ColumnarMorsel)` | `Affected(WriteOutcome)`	Result of `query_morsel`	None	None	Return enum from `WorkerSession::query_morsel`: `Morsel(ColumnarMorsel)` for row-returning queries or `Affected(WriteOutcome)` for DML.
+WriteOutcome	struct { affected, auto_id }	Mutation receipt	None	None	Mutation receipt returned by `WorkerSession::execute_write`: `affected: u64` and `auto_id: u64`.
+WorkerStatsSnapshot	13 latency/cache/wire counters	Per-worker telemetry	None	None	Telemetry snapshot returned by `WorkerSession::stats_snapshot`: `queries`, `plan_hits`, `plan_misses`, `hit_ratio`, `mean_us`, `p50_us`, `p95_us`, `p99_us`, `max_us`, `bytes_sent`, `bytes_received`, `reconnects`, and `rshutdown_resets`.
+WireClientError	struct { kind, sql_state, message }	Typed error with SQLSTATE	None	None	Error type carrying `kind: ErrorKind`, 5-character `sql_state: String`, and redacted `message: String`.
+ErrorKind	6 variants (`Connection`..`General`)	Error classification	None	None	Six semantic categories mapped to host exceptions: `Connection` (`08xxx`), `Syntax` (`42xxx`, `HY093`), `Constraint` (`23xxx`), `Conflict` (`40001`), `Limit` (`54xxx`), and `General` (`HY000`).
+redact_diagnostic	fn(&str) -> String	Credential scrubber	None	None	Scrubs `password=`, `token=`, `secret=`, and `bearer ` values in error strings before returning diagnostics to callers.
+contains_trojan_bidi_sql	fn(&str) -> bool	Bidi/zero-width SQL check	None	None	Returns `true` if a raw SQL string contains Unicode bidirectional override characters (`U+202A..=U+202E`, `U+2066..=U+2069`), zero-width controls (`U+200B..=U+200F`), or BOM (`U+FEFF`).
+VectorF32	`VectorF32::from_vec` / `from_le_bytes`	Cosine / L2 vector math	None	None	SIMD-friendly `f32` vector helper: `from_vec`, `from_le_bytes`, `dimension`, `as_slice`, `to_le_bytes`, `cosine_similarity`, and `l2_distance`.
+DecimalVal	DecimalVal::parse	Fixed-point decimal ops	None	None	Fixed-point decimal helper supporting `parse`, `checked_add`, `checked_sub`, `mul(other, round_scale)`, and `format_scaled(opt_scale)`.
+JsonTapeDoc	JsonTapeDoc::parse	Pointer / JSONPath / JCS	None	None	Tape-backed JSON helper supporting `parse`, `as_str`, `to_canonical_jcs` (RFC 8785), `at_pointer` (RFC 6901), `select_path` (JSONPath with result cap), and `to_tree`.
+DinkyClient	`DinkyClient::connect` / `connect_tcp`	dinkydb-server::client	connect timeout `3s`	None	Synchronous `DNKY` v2 client in `dinkydb-server::client`.
+DinkyCancelHandle	`client.cancel_handle()` -> `handle.cancel()`	Instant remote query cancel	None	None	Thread-safe handle obtained via `DinkyClient::cancel_handle()`.
+DinkyPool	DinkyPool::new(DinkyPoolConfig)	Bounded idle RPC pool	max idle `16`	None	Bounded auto-reconnecting idle connection pool.
+DinkyPoolConfig	pool endpoint/timeout config struct	dinkydb-server::client	port `3466`	None	Pool configuration struct specifying endpoint (Unix socket and/or TCP address), target database, optional password, connect timeout (`3s` default), and idle cap (`16`).
+PooledDinkyClient	RAII guard returned by `DinkyPool`	Derefs to `DinkyClient`	None	None	RAII handle returned by `DinkyPool`.
+SqlRow	typed column/index getters	Row wrapper	None	None	Typed row wrapper holding `Arc<Vec<String>>` column names and `Vec<Value>`.
+SqlRows	`columns: Arc<Vec<String>>`, `rows: Vec<SqlRow>`	Resultset wrapper	None	None	Resultset wrapper implementing `IntoIterator<Item = SqlRow>` with `from_raw`, `len`, `is_empty`, and `into_first`.
+SqlExecOutcome	struct { affected_rows, last_auto_id }	Non-row SQL receipt	None	None	Receipt returned by `DinkyClient::exec_sql`: `affected_rows: u64` and `last_auto_id: u64`.
+ToDinkyParam	trait converting Rust types to `Value`	Zero-interpolation bind	None	None	Trait implemented for primitive Rust types to bind directly into `Vec<Value>` without SQL string interpolation.
+
+@example
+use dinkydb_wire_client::{ClientPolicy, EndpointSpec, MorselOutcome, WorkerSession};
+use std::path::PathBuf;
+
+let policy = ClientPolicy::default();
+let endpoint = EndpointSpec::Unix {
+    socket_path: PathBuf::from("/run/dinkydb/dinkydb-rpc.sock"),
+    timeout_ms: 5_000,
+};
+let mut sess = WorkerSession::connect(endpoint, "app", policy)?;
+sess.on_request_init();
+match sess.query_morsel("SELECT id, name FROM users WHERE id = :id", &[], &[("id".into(), 42i64.into())])? {
+    MorselOutcome::Morsel(morsel) => {
+        let rows = morsel.to_rows()?;
+        println!("rows={}", rows.len());
+    }
+    MorselOutcome::Affected(out) => println!("affected={}", out.affected),
+}
+sess.on_request_shutdown();
+
+@diagnostics
+- Call `WorkerSession::stats_snapshot()` to inspect plan hit ratio, `p50`/`p95`/`p99` query latency in microseconds, wire bytes, reconnect counts, and `rshutdown_resets`.
+- Call `DinkyClient::server_status()` or `WorkerSession::server_status()` for daemon-level `FleetServerStatus` metrics.
+- Call `DinkyClient::stats()` for single-database `ServerStats` (WAL and buffer pool counters).
+
+@deltas
+- `dinkydb-server::client` exports `DinkyClient` and `DinkyPool` (not `DinkyRpcClient` or `DinkyRpcPool`).
+- `dinkydb-wire-client` targets `DNKY` v2 (`dinky serve`) and does not speak legacy v10 SQL wire (`3465`).
+- See also: server-wire.md, dinky-cli.md, dinky-shell-client.md.

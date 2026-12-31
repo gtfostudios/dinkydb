@@ -1,0 +1,65 @@
+@topic name=toml-config kind=Config feature=Built-in items=33
+#items[33/33]	item	syntax	scope	default	toml_key	summary
+profile	"edge-flash" | "htap-fast" | "strict-acid" | "ephemeral-cache"	`dinkydb.toml` top-level	"htap-fast"	profile	Selects the base `NamedProfile` before merging top-level sections and the matching `[profiles.<name>]` override table.
+storage.page_size_bytes	4096 | 16384 | 65536	`dinkydb.toml` `[storage]`	16384	storage.page_size_bytes	Database page frame size in bytes.
+storage.io_engine	"auto" | "posix" | "io_uring_direct"	`dinkydb.toml` `[storage]`	`"auto"` (`"posix"` on `ephemeral-cache`)	storage.io_engine	Selects the page I/O backend preference (`IoEngineMode`).
+storage.verify_checksums_on_read	bool	`dinkydb.toml` `[storage]`	true	storage.verify_checksums_on_read	Controls whether read paths verify the 128-bit BLAKE3 page frame tag.
+storage.flash_nowa_packing	bool	`dinkydb.toml` `[storage]`	`true` (`false` on `ephemeral-cache`)	storage.flash_nowa_packing	Toggles out-of-place page bin-packing and lifetime grouping to reduce flash write amplification.
+memory.buffer_pool_mib	`usize` (clamped `>= 4`)	`dinkydb.toml` `[memory]`	`256` (`htap-fast`)	memory.buffer_pool_mib	Hard user-space buffer pool cap in MiB (no OS `mmap`).
+memory.work_mem_mib	`usize` (clamped `>= 1`, converted to bytes)	`dinkydb.toml` `[memory]`	`None` (exec default `16 MiB`)	memory.work_mem_mib	Per-query external spill threshold in MiB.
+memory.hot_record_tier_mib	`usize` (reserved no-op)	`dinkydb.toml` `[memory]`	Ignored	memory.hot_record_tier_mib	Parsed in `RawMemory` (`crates/dinkydb-core/src/lib.rs`) for schema compatibility and currently ignored via `let _ = m.hot_record_tier_mib;`.
+auto_tune.mode	"off" | "embedded" | "edge" | "server" | "dedicated"	`dinkydb.toml` `[auto_tune]`	`"off"` (struct default)	auto_tune.mode	High-level auto-tuning preset (`AutoTuneMode`).
+auto_tune.max_ram_percent	`u8` (`5..=80`)	`dinkydb.toml` `[auto_tune]`	`None` (mode default)	auto_tune.max_ram_percent	Optional cap on effective RAM percentage (`min(host_ram, cgroup_ram_limit)`).
+auto_tune.dynamic_stabilizer	bool	`dinkydb.toml` `[auto_tune]`	true	auto_tune.dynamic_stabilizer	Enables the periodic live RSS, WAL, and snapshot stabilizer loop in `dinky serve`.
+auto_tune.explain	bool	`dinkydb.toml` `[auto_tune]`	true	auto_tune.explain	Emits a structured startup summary (`AutoTunePlan::summary_line`) showing effective RAM, cgroup status, CPU quota, detected storage class, DB footprint, pool split, query memory pool, concurrency limits, WAL threshold, and `io_uring` sel...
+concurrency.isolation	"si" | "ssi"	`dinkydb.toml` `[concurrency]`	`"si"` (`"ssi"` on `strict-acid`)	concurrency.isolation	Default MVCC transaction isolation level (`IsolationMode`).
+concurrency.conflict_retries	`usize` (clamped `<= 64`)	`dinkydb.toml` `[concurrency]`	`4` (`6` `strict-acid`, `2` `ephemeral-cache`)	concurrency.conflict_retries	Maximum bounded automatic retries on retryable MVCC conflicts (`WriteConflict`, `SerializationFailure`, `LockConflict`).
+concurrency.group_commit_window_us	u64	`dinkydb.toml` `[concurrency]`	`1000` (`htap-fast`)	concurrency.group_commit_window_us	Coalescing window in microseconds for `GroupCommitWal`.
+concurrency.wal_max_mib	`usize` (clamped `>= 1`)	`dinkydb.toml` `[concurrency]`	`64` (`htap-fast`)	concurrency.wal_max_mib	Maximum WAL size in MiB before checkpointing triggers.
+durability.mode	"group_commit" | "strict_fsync" | "checkpoint_sync"	`dinkydb.toml` `[durability]`	`"group_commit"` (`htap-fast`)	durability.mode	WAL durability mode (`DurabilityMode`).
+encryption.enabled	bool	`dinkydb.toml` `[encryption]`	false	encryption.enabled	Enables at-rest AEAD encryption and 2-slot Envelope KMS key sealing.
+encryption.tpm2	"auto" | "required" | "off"	`dinkydb.toml` `[encryption]`	"auto"	encryption.tpm2	Controls hardware TPM 2.0 (`/dev/tpmrm0`) policy (`Tpm2Mode`).
+encryption.tpm2_pcrs	`Vec<u8>` (each `0..=23`)	`dinkydb.toml` `[encryption]`	[0, 2, 7]	encryption.tpm2_pcrs	List of TPM 2.0 PCR indices bound to the sealed key.
+encryption.systemd_cred_name	`Option<String>` (empty becomes `None`)	`dinkydb.toml` `[encryption]`	None	encryption.systemd_cred_name	Optional systemd credential name used for non-interactive key unlock.
+encryption.key_file	`Option<PathBuf>` (empty becomes `None`)	`dinkydb.toml` `[encryption]`	None	encryption.key_file	Optional path to a master key file.
+encryption.recovery_slot	bool	`dinkydb.toml` `[encryption]`	true	encryption.recovery_slot	Whether to maintain a secondary recovery key slot alongside the primary provider.
+[profiles.<name>]	Override tables for `storage`, `memory`, `concurrency`, `durability`, `auto_tune`	dinkydb.toml	None	profiles.<name>.*	Per-profile override tables keyed by `"edge-flash"`, `"htap-fast"`, `"strict-acid"`, or `"ephemeral-cache"`.
+NamedProfile	EdgeFlash | HtapFast | StrictAcid | EphemeralCache	`dinkydb-core` enum	HtapFast	profile	Exact defaults returned by `DinkyConfig::for_profile` (`crates/dinkydb-core/src/lib.rs`):
+AutoTuneMode	Off | Embedded | Edge | Server | Dedicated	`dinkydb-core::autotune` enum	Off	auto_tune.mode	Enum with variants `Off` (0%), `Embedded` (15%), `Edge` (25%), `Server` (45%), and `Dedicated` (65%).
+StorageClass	Nvme | Ssd | FlashSd | Hdd | Tmpfs | NetworkFs | Unknown	`dinkydb-core::autotune` enum	Probed	Read-only	Enum classifying backing storage probed via `/proc/self/mountinfo` and `/sys/block/<dev>/queue/rotational`: `Nvme` (`nvme*`), `Ssd` (non-rotational `0`), `FlashSd` (`mmcblk*`), `Hdd` (rotational `1`), `Tmpfs` (`tmpfs`/`ramfs`), `NetworkF...
+IoEngineMode	Auto | Posix | IoUringDirect	`dinkydb-core` enum	Auto	storage.io_engine	Enum with variants `Auto` (default), `Posix` (lockless `pread`/`pwrite`), and `IoUringDirect` (Linux `io_uring` with `O_DIRECT` and automatic buffered/POSIX fallback).
+IsolationMode	Si | Ssi	`dinkydb-core` enum	Si	concurrency.isolation	Enum with variants `Si` (Snapshot Isolation) and `Ssi` (Serializable Snapshot Isolation).
+DurabilityMode	GroupCommit | StrictFsync | CheckpointSync	`dinkydb-core` enum	GroupCommit	durability.mode	Enum with variants `GroupCommit`, `StrictFsync`, and `CheckpointSync`.
+Tpm2Mode	Auto | Required | Off	`dinkydb-core` enum	Auto	encryption.tpm2	Enum with variants `Auto` (default), `Required`, and `Off`.
+dinky-client.toml	`host`, `port`, `socket`, `database`, `password_file`, `format`, `color`, `timing`, `connect_timeout_ms`, `io_timeout_ms`, `history_max_entries`, `[profiles.<name>]`	`dinky-shell` `ClientConfig`	`127.0.0.1:3466`, `format = "box"`	--config <PATH>	`ClientConfig` fields and validated ranges (`ClientConfig::validate`):
+`DINKY_*` env vars	`DINKY_HOST`, `DINKY_PORT`, `DINKY_SOCKET`, `DINKY_DB`, `DINKY_PASSWORD`, `DINKY_RPC_PORT`, `DINKY_RPC_SOCKET`, `DINKY_NO_ARENA_TUNE`	Environment overrides	Unset	Env	Environment variables recognized across `dinky-client`, `dinky-shell`, and `dinky`:
+
+@example
+profile = "htap-fast"
+
+[storage]
+page_size_bytes = 16384
+io_engine = "auto"
+verify_checksums_on_read = true
+flash_nowa_packing = true
+
+[memory]
+buffer_pool_mib = 128
+work_mem_mib = 16
+
+[auto_tune]
+mode = "server"
+dynamic_stabilizer = true
+explain = true
+
+[concurrency]
+
+@diagnostics
+- Run `dinky-client --help` or `dinky-client --version` to verify compiled RPC defaults and detected CPU SIMD tier (`dinkydb_hw::cpu_caps()`).
+- Enable `auto_tune.explain = true` to log `AutoTunePlan::summary_line()` at startup, confirming `ram`, `cgroup`, `cpus`, `disk`, `pool`, `qpool`, `work_mem`, `conn`, `active_q`, `open_dbs`, `wal`, and `uring`.
+- Run `dinky-client --ai -e "SHOW VARIABLES"` or `SHOW STATUS` against a running server to inspect live session/server state.
+
+@deltas
+- `memory.hot_record_tier_mib` is accepted in TOML for forward compatibility but is currently a no-op.
+- `dinkydb.toml` `[profiles.<name>]` overrides do not support nested `[encryption]` blocks.
+- See also storage-engine.md for how `FrameBudget`, `IoEngineMode`, and `GroupCommitWal` execute these settings, and pax-columnar.md for cold segment compression.

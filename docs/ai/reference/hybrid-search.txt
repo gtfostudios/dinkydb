@@ -1,0 +1,70 @@
+@topic name=hybrid-search kind=Search feature=Built-in items=38
+#items[38/38]	item	syntax	scope	default	toml_key	summary
+RaBitQCodebook	RaBitQCodebook::new(dim: usize, seed: u64)	dinkydb_search::rabitq	`FWHT_ROUNDS=3`, `QUERY_BIT_PLANES=4`	None	Deterministic orthogonal projection codebook for RaBitQ 1-bit quantization.
+RaBitQCode	pub struct RaBitQCode { bits, norm, dot_q_bar, pop_b }	dinkydb_search::rabitq	None	None	Packed 1-bit binary sign representation for a single rotated vector.
+RotatedQuery	pub struct RotatedQuery { rotated, norm, ... }	dinkydb_search::rabitq	None	None	Pre-rotated and 4-plane uniformly quantized query vector for repeated popcount scoring.
+exact_l2_sq	exact_l2_sq(a: &[f32], b: &[f32]) -> f32	dinkydb_search::rabitq	None	None	Computes exact squared Euclidean distance between two equal-length `f32` slices via runtime SIMD dispatch in `dinkydb_hw::l2_sq_f32`.
+exact_cosine	exact_cosine(a: &[f32], b: &[f32]) -> f32	dinkydb_search::rabitq	None	None	Computes exact cosine similarity between two equal-length `f32` slices via runtime SIMD dispatch in `dinkydb_hw::cosine_f32`.
+VamanaIndex	VamanaIndex::new(dim, max_degree_r, search_list_l, alpha)	dinkydb_search::vamana	`R=32`, `L=64`, `alpha=1.2`	None	Single-layer navigable Vamana proximity graph using RaBitQ 1-bit routing and exact `f32` L2 squared reranking.
+CREATE INDEX ... USING vamana	CREATE INDEX idx ON tbl (col) USING vamana;	SQL DDL (`dinkydb-sql`, `dinkydb-exec`)	`R=32`, `L=64`, `alpha=1.2`	None	SQL DDL creating an incrementally maintained Vamana vector index on a single `VECTOR`, `BLOB`, or `TEXT` column.
+Bm25Index	Bm25Index::with_options(k1, b, skip_stopwords)	dinkydb_search::bm25	`k1=1.2`, `b=0.75`, `skip_stopwords=false`	None	Incremental BM25 full-text index partitioned into `BLOCK_SIZE = 64` skip blocks.
+BLOCK_SIZE	pub const BLOCK_SIZE: usize = 64	dinkydb_search::bm25	64	None	Constant equal to `64`, defining the number of postings per skip block in `Bm25Index`.
+DEFAULT_K1	pub const DEFAULT_K1: f32 = 1.2	dinkydb_search::bm25	1.2	None	Constant equal to `1.2`, the default BM25 term-frequency saturation parameter.
+DEFAULT_B	pub const DEFAULT_B: f32 = 0.75	dinkydb_search::bm25	0.75	None	Constant equal to `0.75`, the default BM25 document-length normalization parameter.
+tokenize	tokenize(text: &str, skip_stopwords: bool) -> Vec<String>	dinkydb_search::bm25	None	None	Splits text into lowercased Unicode alphanumeric tokens with optional English stopword removal.
+Posting	pub struct Posting { doc_id: u64, tf: u32 }	dinkydb_search::bm25	None	None	Single document-term entry holding `doc_id: u64` and term frequency `tf: u32`.
+PostingBlock	pub struct PostingBlock { max_doc_id, block_max_bm25_score, ... }	dinkydb_search::bm25	None	None	Fixed-capacity posting block carrying `max_doc_id: u64` and `block_max_bm25_score: f32` skip metadata for Block-Max WAND pruning.
+Bm25SearchStats	pub struct Bm25SearchStats { docs_evaluated, blocks_skipped, blocks_visited, total_query_blocks }	dinkydb_search::bm25	None	None	Diagnostics struct returned by `Bm25Index::search_bm25_with_stats` with `docs_evaluated`, `blocks_skipped`, `blocks_visited`, `total_query_blocks`, and `block_skip_ratio() -> f64`.
+CREATE INDEX ... USING bm25	CREATE INDEX idx ON tbl (col) USING bm25;	SQL DDL (`dinkydb-sql`, `dinkydb-exec`)	`k1=1.2`, `b=0.75`	None	SQL DDL creating an incrementally maintained Block-Max WAND BM25 index on a single `TEXT` column.
+BM25_MATCH	BM25_MATCH(col, query_text)	SQL function (`dinkydb-exec`)	None	None	Two-argument SQL function `BM25_MATCH(col, query_text)` returning the BM25 relevance score for a `TEXT` column.
+HybridIndex	HybridIndex::new(dim: usize)	dinkydb_search	`rrf_k=60.0`, `rerank_factor=8`	None	Unified hybrid search engine combining `VamanaIndex` and `Bm25Index` via Reciprocal Rank Fusion (`score = sum(1 / (rrf_k + rank))`, 1-based rank).
+DEFAULT_RRF_K	pub const DEFAULT_RRF_K: f32 = 60.0	dinkydb_search	60.0	None	Constant equal to `60.0`, the default Reciprocal Rank Fusion smoothing constant.
+DEFAULT_VAMANA_R	pub const DEFAULT_VAMANA_R: usize = 32	dinkydb_search	32	None	Constant equal to `32`, the default Vamana maximum graph degree (`R`).
+DEFAULT_VAMANA_L	pub const DEFAULT_VAMANA_L: usize = 64	dinkydb_search	64	None	Constant equal to `64`, the default Vamana greedy search beam width (`L`).
+DEFAULT_VAMANA_ALPHA	pub const DEFAULT_VAMANA_ALPHA: f32 = 1.2	dinkydb_search	1.2	None	Constant equal to `1.2`, the default Vamana occlusion pruning factor (`alpha`).
+DEFAULT_RERANK_FACTOR	pub const DEFAULT_RERANK_FACTOR: usize = 8	dinkydb_search	8	None	Constant equal to `8`, the default exact reranking multiplier for Vamana queries (`top k * rerank_factor` reranked exactly).
+ScoredDoc	pub struct ScoredDoc { doc_id: u64, score: f32 }	dinkydb_search	None	None	Copyable search result holding `doc_id: u64` and `score: f32`.
+SearchError	pub enum SearchError	dinkydb_search	None	None	Error enum returned by `dinkydb-search`: `DimensionMismatch`, `InvalidParameter`, `Serialization`, and `UnsupportedValue`.
+encode_vector_value	encode_vector_value(vec: &[f32]) -> Value	dinkydb_search	None	None	Encodes an `f32` slice as a little-endian `dinkydb_core::Value::Blob`.
+decode_vector_value	decode_vector_value(value: &Value) -> Result<Vec<f32>, SearchError>	dinkydb_search	None	None	Decodes a little-endian `Value::Blob` into `Vec<f32>`, returning `SearchError::UnsupportedValue` or `SearchError::Serialization` on malformed inputs.
+VEC_FROMTEXT	VEC_FROMTEXT(text)	SQL scalar (`dinkydb-exec`)	None	None	One-argument SQL function parsing a textual vector literal into a binary vector value.
+VEC_COSINE	VEC_COSINE(vec_a, vec_b)	SQL scalar (`dinkydb-exec`)	None	None	Two-argument SQL function returning cosine similarity between two vectors.
+VEC_DISTANCE_COSINE	VEC_DISTANCE_COSINE(vec_a, vec_b)	SQL scalar (`dinkydb-exec`)	None	None	Two-argument SQL function returning cosine distance between two vectors.
+VEC_L2	VEC_L2(vec_a, vec_b)	SQL scalar (`dinkydb-exec`)	None	None	Two-argument SQL function returning Euclidean (L2) distance between two vectors.
+VEC_L2_SQ	VEC_L2_SQ(vec_a, vec_b)	SQL scalar (`dinkydb-exec`)	None	None	Two-argument SQL function returning squared Euclidean distance between two vectors.
+VEC_DOT	VEC_DOT(vec_a, vec_b)	SQL scalar (`dinkydb-exec`)	None	None	Two-argument SQL function returning the inner (dot) product of two vectors.
+VEC_DIMS	VEC_DIMS(vec)	SQL scalar (`dinkydb-exec`)	None	None	One-argument SQL function returning the dimension count of a vector value.
+RTreeIndex	RTreeIndex::new(dims: usize)	`dinkydb_exec::rtree` / `dinkydb_math::spatial`	`MAX_ENTRIES=16`, `MIN_ENTRIES=6`	None	N-dimensional bounding-box R-Tree spatial index (`MAX_ENTRIES = 16`, `MIN_ENTRIES = 6`) with quadratic node splits.
+BBox	BBox::new(min: Vec<f64>, max: Vec<f64>)	`dinkydb_exec::rtree` / `dinkydb_math::spatial`	None	None	N-dimensional axis-aligned minimum bounding rectangle with `min: Vec<f64>` and `max: Vec<f64>`.
+SpatialError	pub enum SpatialError	`dinkydb_exec::rtree` / `dinkydb_math::spatial`	None	None	Error enum returned by `BBox` validation: `InvalidDimensions`, `NonFiniteCoordinate`, and `InvertedBounds`.
+CREATE VIRTUAL TABLE ... USING rtree	CREATE VIRTUAL TABLE t USING rtree(id, minX, maxX, minY, maxY);	SQL DDL (`dinkydb-sql`, `dinkydb-exec`)	None	None	SQL DDL creating an incrementally maintained N-dimensional R-Tree spatial table backed by `RTreeIndex`.
+
+@example
+-- Vector index with Vamana graph
+CREATE TABLE docs (
+  id INT PRIMARY KEY,
+  body TEXT,
+  embedding VECTOR(384)
+);
+CREATE INDEX idx_docs_emb ON docs (embedding) USING vamana;
+CREATE INDEX idx_docs_body ON docs (body) USING bm25;
+
+-- Exact vector distance ordering and BM25 scoring
+SELECT id, VEC_L2_SQ(embedding, VEC_FROMTEXT('[0.1, 0.2, ...]')) AS dist
+FROM docs
+ORDER BY dist ASC
+LIMIT 10;
+
+SELECT id, BM25_MATCH(body, 'acid mvcc storage') AS score
+FROM docs
+ORDER BY score DESC
+
+@diagnostics
+- Call `Bm25Index::search_bm25_with_stats` to inspect `docs_evaluated`, `blocks_skipped`, `blocks_visited`, `total_query_blocks`, and `block_skip_ratio()`.
+- Call `Bm25Index::block_count_for_term` and `Bm25Index::term_block_summaries` to inspect per-term block bounds `(max_doc_id, block_max_bm25_score, len)`.
+- Call `VamanaIndex::tombstone_count` to monitor deleted nodes awaiting lazy compaction, and `VamanaIndex::len` for live vector count.
+- Use `EXPLAIN` on SQL queries to confirm index routing on `USING vamana`, `USING bm25`, and `USING rtree` tables.
+
+@deltas
+- `VamanaIndex::search` always reranks by exact `f32` squared L2 distance; cosine and dot metrics are evaluated through `VEC_COSINE`, `VEC_DISTANCE_COSINE`, and `VEC_DOT` scalar functions.
+- Compiled SIMD dispatch in `crates/dinkydb-search` uses the vendored workspace crate `dinkydb_hw`.

@@ -1,0 +1,72 @@
+@topic name=ffi-php-apis kind=API feature=Built-in_(optional_feature_jni;_separate_cdylibs_dinkydb-ffi,_dinkydb-php) items=41
+#items[41/41]	item	syntax	scope	default	toml_key	summary
+dinky_version	const char *dinky_version(void)	C99 ABI static version string (borrowed)	None	None	Returns a static NUL-terminated UTF-8 version string.
+dinky_open	DinkyHandle *dinky_open(const char *path_utf8, const char *profile_utf8)	C99 ABI open/create database	profile = "htap-fast"	None	Opens or creates a `.dinky` database at `path_utf8`.
+dinky_open_encrypted	DinkyHandle *dinky_open_encrypted(const char *path_utf8, const uint8_t *key_ptr, size_t key_len)	C99 ABI open/create AEAD DB (`key_len == 32`)	None	None	Opens or creates an XChaCha20-Poly1305 AEAD-encrypted `.dinky` database using a raw 32-byte Data Encryption Key (`key_len` must equal `32`).
+dinky_rekey	int64_t dinky_rekey(DinkyHandle *handle, const uint8_t *old_key_ptr, size_t old_key_len, const uint8_t *new_key_ptr, size_t new_key_len)	C99 ABI atomic DEK rotation	None	None	Checkpoints committed MVCC state, re-encrypts all pages with fresh 24-byte nonces into a sibling temp file, atomically swaps the `.dinky` file, truncates the sibling WAL, and reopens the live handle under `new_key`.
+dinky_close	void dinky_close(DinkyHandle *handle)	C99 ABI close and free handle (`NULL` safe)	None	None	Closes and frees a `DinkyHandle` previously returned by `dinky_open` or `dinky_open_encrypted`.
+dinky_exec_json	char *dinky_exec_json(DinkyHandle *handle, const char *sql_utf8)	C99 ABI SQL execution returning heap JSON	None	None	Executes one or more semicolon-separated SQL statements and returns a newly allocated NUL-terminated UTF-8 JSON string.
+dinky_checkpoint	int64_t dinky_checkpoint(DinkyHandle *handle)	C99 ABI flush MVCC state and truncate WAL	None	None	Flushes committed MVCC state into the main `.dinky` file and truncates the WAL cleanly.
+dinky_last_error	const char *dinky_last_error(void)	C99 ABI thread-local error message (borrowed)	""	None	Returns a thread-local NUL-terminated UTF-8 error string, or `""` when no error is recorded.
+dinky_free_string	void dinky_free_string(char *ptr)	C99 ABI free string from `dinky_exec_json`	None	None	Releases a string returned by `dinky_exec_json`.
+DinkyDb::open	public static function open(string $path, string $profile = 'htap-fast', ?string $libraryPath = null): self	PHP 8.2+ FFI wrapper	`'htap-fast'`, `'libdinkydb_ffi.so'`	None	Static constructor in `crates/dinkydb-ffi/bindings/php/DinkyDb.php` wrapping `dinky_open`.
+DinkyDb::openEncrypted	public static function openEncrypted(string $path, string $key32, ?string $libraryPath = null): self	PHP 8.2+ FFI wrapper (32-byte key)	'libdinkydb_ffi.so'	None	Static constructor wrapping `dinky_open_encrypted`.
+DinkyDb::rekey	public function rekey(string $oldKey32, string $newKey32): int	PHP 8.2+ FFI wrapper atomic DEK rotation	None	None	Instance method wrapping `dinky_rekey`.
+DinkyDb::version	public static function version(?string $libraryPath = null): string	PHP 8.2+ FFI wrapper	'libdinkydb_ffi.so'	None	Static method returning the native library version from `dinky_version`.
+DinkyDb::exec	public function exec(string $sql): array	PHP 8.2+ FFI wrapper decoded JSON envelope	None	None	Instance method calling `dinky_exec_json`, copying the string with `FFI::string`, freeing the native buffer inside `finally` via `dinky_free_string`, and decoding JSON with `JSON_THROW_ON_ERROR`.
+DinkyDb::checkpoint	public function checkpoint(): int	PHP 8.2+ FFI wrapper flush and truncate WAL	None	None	Instance method wrapping `dinky_checkpoint`.
+DinkyDb::lastError	public function lastError(): string	PHP 8.2+ FFI wrapper thread-local error	""	None	Instance method returning the calling thread's last error string via `dinky_last_error`.
+DinkyDb::close	public function close(): void	PHP 8.2+ FFI wrapper (also called in `__destruct`)	None	None	Instance method calling `dinky_close` once and setting `$this->handle = null`.
+Java_com_gtfostudios_dinkydb_DinkyDb_nativeVersion	extern "system" fn(..., _class) -> jstring	JNI (`--features jni`)	None	--features jni	JNI export (compiled with `--features jni`) for `DinkyDb.nativeVersion() -> String`.
+Java_com_gtfostudios_dinkydb_DinkyDb_nativeOpen	extern "system" fn(..., path, profile) -> jlong	JNI (`--features jni`)	profile = "htap-fast"	--features jni	JNI export for `DinkyDb.nativeOpen(path: String, profile: String?) -> Long`.
+Java_com_gtfostudios_dinkydb_DinkyDb_nativeOpenEncrypted	extern "system" fn(..., path, key32) -> jlong	JNI (`--features jni`)	None	--features jni	JNI export for `DinkyDb.nativeOpenEncrypted(path: String, key32: ByteArray) -> Long`.
+Java_com_gtfostudios_dinkydb_DinkyDb_nativeRekey	extern "system" fn(..., handle_ptr, old_key32, new_key32) -> jlong	JNI (`--features jni`)	None	--features jni	JNI export for `DinkyDb.nativeRekey(handle: Long, oldKey32: ByteArray, newKey32: ByteArray) -> Long`.
+Java_com_gtfostudios_dinkydb_DinkyDb_nativeExecJson	extern "system" fn(..., handle_ptr, sql) -> jstring	JNI (`--features jni`)	None	--features jni	JNI export for `DinkyDb.nativeExecJson(handle: Long, sql: String) -> String`.
+Java_com_gtfostudios_dinkydb_DinkyDb_nativeCheckpoint	extern "system" fn(..., handle_ptr) -> jlong	JNI (`--features jni`)	None	--features jni	JNI export for `DinkyDb.nativeCheckpoint(handle: Long) -> Long`.
+Java_com_gtfostudios_dinkydb_DinkyDb_nativeClose	extern "system" fn(..., handle_ptr)	JNI (`--features jni`)	None	--features jni	JNI export for `DinkyDb.nativeClose(handle: Long)`.
+DinkyDb\Client	final class Client	Native PHP 8.5 Zend extension (`dinkydb.so`)	`/run/dinkydb/dinkydb-rpc.sock`, `127.0.0.1:3466`	dinkydb.so	Final non-serializable connection handle registered in `crates/dinkydb-php/src/lib.rs` (24 methods).
+DinkyDb\Cursor	final class Cursor implements \Iterator, \Countable	Native PHP 8.5 streaming/morsel result cursor	None	dinkydb.so	Final non-serializable result cursor implementing `\Iterator` and `\Countable`.
+DinkyDb\Plan	final class Plan	Native PHP 8.5 compiled statement handle	None	dinkydb.so	Final non-serializable reusable server-compiled statement handle returned by `Client::compile()`.
+DinkyDb\WriteReceipt	final class WriteReceipt	Native PHP 8.5 write result (`affected`, `autoId`)	None	dinkydb.so	Final class returned by `Client::execute()` and `Plan::execute()`.
+DinkyDb\WorkerStats	final class WorkerStats	Native PHP 8.5 worker telemetry snapshot	None	dinkydb.so	Final class returned by `Client::stats()`.
+DinkyDb\Isolation	enum Isolation: int	Native PHP 8.5 backed enum (`Snapshot`, `Serializable`)	`Snapshot` (0)	dinkydb.so	Native PHP 8.5 int-backed enum with cases `Snapshot = 0` and `Serializable = 1`.
+DinkyDb\RowShape	enum RowShape: int	Native PHP 8.5 backed enum (`Map`, `Tuple`, `KeyPair`, `Both`)	`Map` (0)	dinkydb.so	Native PHP 8.5 int-backed enum with cases `Map = 0`, `Tuple = 1`, `KeyPair = 2`, and `Both = 3`.
+DinkyDb\Decimal	final class Decimal implements \Stringable	Native PHP 8.5 exact 128-bit scaled decimal	None	dinkydb.so	Final class implementing `\Stringable` for exact 128-bit scaled fixed-point decimals.
+DinkyDb\JsonDoc	final class JsonDoc implements \Stringable	Native PHP 8.5 lazy SIMD JSONB tape handle	None	dinkydb.so	Final class implementing `\Stringable` wrapping a lazy SIMD JSON tape document (`dinkydb-json-tape`).
+DinkyDb\Vector	final class Vector	Native PHP 8.5 packed float32 embedding vector	None	dinkydb.so	Final class storing packed IEEE-754 float32 embedding vectors.
+DinkyDb\Error	class Error extends \RuntimeException	Native PHP 8.5 base exception (`$sqlState`, `sqlState()`)	"HY000"	dinkydb.so	Base exception class extending `\RuntimeException`.
+DinkyDb\ConnectionError	final class ConnectionError extends Error	Native PHP 8.5 connection/socket failure	None	dinkydb.so	Final subclass of `DinkyDb\Error` thrown on socket, transport, or endpoint confinement failures.
+DinkyDb\ConflictError	final class ConflictError extends Error	Native PHP 8.5 MVCC write/serialization conflict	None	dinkydb.so	Final subclass of `DinkyDb\Error` thrown on MVCC `WriteConflict`, SSI `SerializationFailure`, or lock conflicts.
+DinkyDb\ConstraintError	final class ConstraintError extends Error	Native PHP 8.5 UNIQUE/FK/CHECK/NOT NULL error	None	dinkydb.so	Final subclass of `DinkyDb\Error` thrown on `UNIQUE`, `FOREIGN KEY`, `CHECK`, or `NOT NULL` violations.
+DinkyDb\SyntaxError	final class SyntaxError extends Error	Native PHP 8.5 SQL syntax or argument error	None	dinkydb.so	Final subclass of `DinkyDb\Error` thrown on SQL syntax errors or invalid PHP method arguments.
+DinkyDb\LimitError	final class LimitError extends Error	Native PHP 8.5 frame or query-cap limit error	None	dinkydb.so	Final subclass of `DinkyDb\Error` thrown on frame-size ceilings or `max_queries_per_request` circuit breaker trips.
+dinkydb.max_queries_per_request	zend_ini_long("dinkydb.max_queries_per_request", ...)	Optional PHP INI / `-d` per-request query cap	`0` (unlimited)	`php.ini` / `-d`	Read via `zend_ini_long("dinkydb.max_queries_per_request", 31, false)` inside `WorkerState::on_rinit()` (`crates/dinkydb-php/src/lib.rs:110`).
+
+@example
+#include "dinkydb.h"
+#include <stdio.h>
+
+int main(void) {
+    DinkyHandle *db = dinky_open("app.dinky", "htap-fast");
+    if (!db) {
+        fprintf(stderr, "open error: %s\n", dinky_last_error());
+        return 1;
+    }
+    char *json = dinky_exec_json(db, "SELECT 1 + 1 AS total");
+    puts(json);
+    dinky_free_string(json);
+    dinky_checkpoint(db);
+    dinky_close(db);
+    return 0;
+}
+
+@diagnostics
+- Call `dinky_last_error()` (or `DinkyDb::lastError()`) immediately after a `NULL` or `-1` return from `dinkydb-ffi`.
+- Inspect `dinkydb.so` extension metadata via `php --ri dinkydb` (`zm_info_dinkydb` prints version, wire protocol, default RPC socket/port, and active engines).
+- Call `$client->stats()` (returning `DinkyDb\WorkerStats`) or `$client->serverStatus()` inside PHP 8.5 for per-worker query latency percentiles (`p50Us`, `p95Us`, `p99Us`, `meanUs`, `maxUs`), W-TinyLFU plan-cache hit ratio, bytes transferred, reconnects, and `rshutdownResets`.
+
+@deltas
+- `docs/php-extension.md` describes the earlier design spec; several details differ in `crates/dinkydb-php/src/lib.rs` (for example `RowShape` has `Map`, `Tuple`, `KeyPair`, `Both` instead of `LazyRecord`; `Cursor` implements `\Iterator` rather than `\IteratorAggregate`; `WriteReceipt` exposes `affected` and `autoId` without `$returning`; default socket/port are `/run/dinkydb/dinkydb-rpc.sock` and `127.0.0.1:3466`; `timeoutMs` defaults to `5000`; and only `dinkydb.max_queries_per_request` is read via `zend_ini_long`).
+- See rust-api.md for the underlying Rust `Database` and `QueryEngine` APIs.
+- See server-wire.md and wire-client.md for the `DNKY` v2 protocol and client library used by `dinkydb.so`.
+- See docs/php-extension.md for architecture notes and ARM64 benchmark figures.

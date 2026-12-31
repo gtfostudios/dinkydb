@@ -1,0 +1,65 @@
+# dinkydb AI Documentation Index
+
+> Compact, memory-safe, adaptive HTAP embedded database engine and bounded-memory multi-DB SQL daemon written from scratch in Rust.
+
+## CLI & MCP Entry Points
+
+- `dinky docs list --ai`: List all 16 reference topics in compact TSV format (offline, embedded in binary).
+- `dinky docs topic <name> --ai`: Show a topic's metadata and all documented items, syntax, defaults, and TOML/CLI keys.
+- `dinky docs item <name> --ai`: Show exact syntax, scope, default, TOML/CLI key, and summary for one item.
+- `dinky docs search <query> --ai`: Search across all topics, items, syntax, TOML keys, and summaries.
+- `dinky mcp`: Start the built-in read-only stdio JSON-RPC 2.0 MCP server (8 tools: `docs_list_topics`, `docs_get_topic`, `docs_get_item`, `docs_search`, `config_validate`, `config_autotune_plan`, `sql_parse`, `sql_explain`).
+
+## Compact Machine-Readable Indexes
+
+- [docs/ai/topics.tsv](topics.tsv): All 16 topics (6 tab-separated columns).
+- [docs/ai/items.tsv](items.tsv): All 539 documented items with syntax, scope, default, TOML/CLI key, and summary (7 tab-separated columns).
+- [README.md](../../README.md): Project overview, architecture, and workspace crate map.
+- [COMPATIBILITY.md](../../COMPATIBILITY.md): Native format policy and milestone compatibility matrix.
+- [docs/reference/README.md](../reference/README.md): Full human-readable Layer-2 reference index.
+- [docs/wiki/Home.md](../wiki/Home.md): Operator guides and per-command wiki pages.
+
+## Topics
+
+### SQL and Query Engine
+
+- [sql-ddl-dml](reference/sql-ddl-dml.txt) ([full markdown](../reference/sql-ddl-dml.md)): Reference for every SQL statement, column type, storage layout, index method, constraint, join, locking clause, and transaction command parsed by `dinkydb-sql` and executed by `dinkydb-exec`.
+- [sql-functions](reference/sql-functions.txt) ([full markdown](../reference/sql-functions.md)): Reference for every scalar function, aggregate function, window function, window frame clause, operator, and collation implemented in `dinkydb-exec` and `dinkydb-sql`.
+- [sql-pragmas-settings](reference/sql-pragmas-settings.txt) ([full markdown](../reference/sql-pragmas-settings.md)): Reference for database settings, session commands, internal system tables, and wire-protocol introspection in `dinkydb` (which intentionally omits SQLite `PRAGMA` syntax).
+
+### Configuration and Auto-Tuning
+
+- [toml-config](reference/toml-config.txt) ([full markdown](../reference/toml-config.md)): `dinkydb` stores portable per-database invariants inside the `.dinky` superblock on page 0 and reads host/runtime resource tuning from `dinkydb.toml` and `dinky-client.toml` (TOML v1.1).
+
+### Storage Engine
+
+- [storage-engine](reference/storage-engine.txt) ([full markdown](../reference/storage-engine.md)): `dinkydb` implements an explicit user-space storage engine (`#![forbid(unsafe_code)]` in core/MVCC/WAL, isolated `#[allow(unsafe_code)]` only in Linux `io_uring`) using `.dinky` BLAKE3-framed pages, 64-byte-aligned ARM64-safe OLC locks, a Heads/Hints B+Tree, bottom-up bulk loading, multi-writer MVCC (SI/SSI), and group-committed WAL recovery.
+
+### Columnar, JSONB, and Live Views
+
+- [jsonb-shredding](reference/jsonb-shredding.txt) ([full markdown](../reference/jsonb-shredding.md)): Auto-shredded subcolumnar JSONB storage backed by the zero-copy RFC 8259 tape parser (`dinkydb-json-tape`) and compressed columnar blocks (`dinkydb-codec::columnar`), with pushed-down equality, range, `LIKE`, and `@>` containment filters.
+- [live-views-ivm](reference/live-views-ivm.txt) ([full markdown](../reference/live-views-ivm.md)): Embedded Z-set incremental view maintenance (`dinkydb-ivm`) supporting `CREATE LIVE VIEW`, `DROP LIVE VIEW`, `O(Delta)` commit updates, exact aggregate retractions, and bilinear 2-table equi-join views.
+- [pax-columnar](reference/pax-columnar.txt) ([full markdown](../reference/pax-columnar.md)): `dinkydb-pax` (`#![forbid(unsafe_code)]`) provides immutable cold PAX columnar segments aligned to 1024-row blocks, adaptive codecs via `dinkydb-codec::columnar`, BRIN zone maps, Grafite/Memento/BinaryFuse8 filters, PGM/RadixSpline learned indexes, and compressed-domain SQL `LIKE` pushdown.
+
+### Hybrid Search and Spatial Indexing
+
+- [hybrid-search](reference/hybrid-search.txt) ([full markdown](../reference/hybrid-search.md)): Native hybrid search combining RaBitQ 1-bit vector quantization, a single-layer Vamana proximity graph, rank-exact Block-Max WAND BM25 full-text search, Reciprocal Rank Fusion (RRF), SQL `VEC_*` pushdown, and N-dimensional spatial R-Tree virtual tables.
+
+### Sync, Branching, Encryption, and KMS
+
+- [sync-crypto-kms](reference/sync-crypto-kms.txt) ([full markdown](../reference/sync-crypto-kms.md)): BLAKE3 content-addressed Prolly/Merkle tree sync, Git-like branching with 3-way merge, per-page and per-WAL AEAD encryption (`XChaCha20-Poly1305` and hardware `AES-256-GCM`), 2-slot `DKMS` v1 key envelope KMS, pure-Rust TPM 2.0 sealing over `/dev/tpmrm0`, and crash-safe database rekeying.
+
+### Server, Wire Protocol, and Wire Client
+
+- [server-wire](reference/server-wire.txt) ([full markdown](../reference/server-wire.md)): Multi-database wire SQL server, local Unix-domain RPC server, `DNKY` v2 binary framing protocol, columnar morsel lanes, and opt-in offline importers provided by `dinkydb-server`.
+- [wire-client](reference/wire-client.txt) ([full markdown](../reference/wire-client.md)): Persistent `DNKY` v2 wire client engine (`dinkydb-wire-client`) for worker pools and PHP-FPM, plus the synchronous Rust RPC client and connection pool (`dinkydb-server::client`).
+
+### CLI and Interactive Shell
+
+- [dinky-cli](reference/dinky-cli.txt) ([full markdown](../reference/dinky-cli.md)): Command-line database administration, query, migration, knowledge-base, server daemon, offline documentation, and MCP stdio server binary (`dinky`).
+- [dinky-shell-client](reference/dinky-shell-client.txt) ([full markdown](../reference/dinky-shell-client.md)): Cross-platform `dinky-client` binary and shared `dinky-shell` VT100/ANSI SQL REPL engine supporting remote `DNKY` v2 servers, local `.dinky` files, TOML v1.1 profiles, backslash meta-commands, and 8 output formats.
+
+### Language APIs and Bindings
+
+- [ffi-php-apis](reference/ffi-php-apis.txt) ([full markdown](../reference/ffi-php-apis.md)): Reference for the `dinkydb` C99 ABI (`libdinkydb_ffi.so`), PHP 8.2+ FFI wrapper (`DinkyDb.php`), optional Android/Kotlin JNI bridge (`--features jni`), and native Rust PHP 8.5 NTS Zend extension (`dinkydb.so`).
+- [rust-api](reference/rust-api.txt) ([full markdown](../reference/rust-api.md)): Reference for the embedded Rust API exposed by the `dinkydb` facade crate, including `Database`, `QueryEngine`, `SqlSession`, `SharedCatalog`, `Transaction`, configuration types, re-exported subsystem entry points, and workspace Cargo feature flags.

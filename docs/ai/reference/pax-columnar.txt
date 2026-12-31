@@ -1,0 +1,42 @@
+@topic name=pax-columnar kind=HTAP feature=Built-in items=18
+#items[18/18]	item	syntax	scope	default	toml_key	summary
+PaxTableSegment	`from_rows`, `scan_column_i64`, `filter_range_i64`, `filter_range_i64_with_stats`, `lookup_sorted_i64`, `filter_like_text`, `materialize_rows`, `write_to_pool`, `read_from_pool`	dinkydb-pax::segment	`PAX_BLOCK_ROWS = 1024`, `MAX_SEGMENT_BYTES = 256 MiB`	None	Immutable cold columnar container holding `schema`, `row_count`, `raw_size_bytes`, and `columns`.
+compact_table_to_pax	(engine, table, schema) -> Result<PaxTableSegment, PaxError>	dinkydb-pax::segment	Uses `IsolationMode::Si` snapshot	None	Opens a consistent read snapshot via `engine.begin(IsolationMode::Si)`, scans all live key-value pairs in `table`, decodes each row with `dinkydb_core::decode_row`, rolls back the snapshot transaction, and encodes the resulting `PaxTable...
+ColumnSchema	{ name: String, col_type: ColumnType }	dinkydb-pax	None	None	Pairs a column `name: String` with its `ColumnType`.
+ColumnType	`Int=1`, `Float=2`, `Bool=3`, `Text=4`, `Blob=5`, `Timestamp=6`, `Uuid=7`, `Ip=8`, `Decimal=9`	dinkydb-pax	None	None	`#[repr(u8)]` logical type tag: `Int = 1`, `Float = 2`, `Bool = 3`, `Text = 4`, `Blob = 5`, `Timestamp = 6`, `Uuid = 7`, `Ip = 8`, `Decimal = 9`.
+`PaxColumn` / `ColumnBlock` / `BytesColumn`	Per-column blocks, `null_mask`, `brin`, `cold_index`	dinkydb-pax::column	`DictFsst` tried when `items.len() >= 16`	None	`PaxColumn` groups a column's 1024-row `ColumnBlock` vector, run-optimized `RoaringBitmap` `null_mask`, optional `BrinIndex`, and optional `ColdRangeIndex`.
+`codec_wire` (`PAXS`)	Binary wire format v2 (reads v1 and v2)	dinkydb-pax::codec_wire	SEG_VERSION = 2	None	Deterministic binary serialization for `PaxTableSegment` inside chained `PageKind::PaxColumnar` pages (each page prefixed by `CHAIN_MAGIC = b"PAX1"`, `next_page: u64 LE`, `chunk_len: u32 LE`).
+FastLanes	`AdaptiveIntBlock::FastLanesFor`, `FastLanesDelta`, `Rle`	dinkydb-codec::columnar::fastlanes	1024-lane blocks	None	Bit-packed 1024-lane integer codecs inside `AdaptiveIntBlock`: `FastLanesFor` (Frame-of-Reference), `FastLanesDelta` (delta + FOR), and `Rle` (run-length encoding).
+LeCo	`AdaptiveIntBlock::LeCo` (linear model + packed residuals)	dinkydb-codec::columnar::leco	Persisted directly in v2	None	Learned compression (`AdaptiveIntBlock::LeCo`) fitting a linear model with bit-packed residuals.
+`ALP` / `ALPRD`	`AlpBlock::Decimal`, `AlpBlock::Rd` (bit-exact `f64`)	dinkydb-codec::columnar::alp	Lossless IEEE-754	None	Lossless IEEE-754 `f64` compression (`AlpBlock::Decimal` for decimal-like floats with exception lists, `AlpBlock::Rd` for general floats using dictionary-coded high bits and packed low bits).
+DICT-FSST+	`DictFsstBlock` (dictionary + FSST symbol compression)	dinkydb-codec::columnar::fsst	Used for `Text` and compact `BytesColumn`	None	`DictFsstBlock` combines dictionary encoding with FSST symbol-table string compression for `Text` columns and repetitive `BytesColumn` blocks.
+Roaring	`RoaringBitmap` (run-optimized NULL bitmask)	dinkydb-codec::columnar::roaring	Empty = 0 B	None	`RoaringBitmap` tracks NULL row IDs per column and calls `run_optimize()` after encoding.
+BrinIndex	`BrinBlockBound { min_i64, max_i64 }`, `global_min`, `global_max`	dinkydb-pax::index	Populated for `Int`/`Timestamp`	None	Stores per-1024-row-block `Option<BrinBlockBound>` (`min_i64`, `max_i64`; `None` for all-NULL blocks) plus segment-level `global_min` / `global_max`.
+GrafiteFilter	Static range filter (`DEFAULT_GRAFITE_BPK = 16`)	`dinkydb-math` via `ColdRangeIndex`	Built on non-null `Int`/`Timestamp`	None	Static range filter (`dinkydb_math::GrafiteFilter`) built over non-null sign-flipped `u64` keys with `DEFAULT_GRAFITE_BPK = 16` bits per unique key.
+MementoFilter	Dynamic range filter (hot B+Tree companion)	`dinkydb-math` via `dinkydb-core::btree`	Lazy on 8B `u64` keys	None	Dynamic range filter (`dinkydb_math::MementoFilter`) used in the hot B+Tree (`dinkydb-core::btree`) rather than cold PAX segments to prune empty `u64`-key range scans over mutable tables.
+BinaryFuse8	Static 8-bit fingerprint filter (RPT join pushdown)	`dinkydb-math` via `dinkydb-exec::optimizer`	Enabled on inner `HashJoin`	None	Static 8-bit fingerprint filter (`dinkydb_math::BinaryFuse8`) used by the optimizer (`dinkydb-exec::optimizer`) for Robust Predicate Transfer (RPT) semi-join pushdown across inner `HashJoin` plans.
+PgmIndex	Learned index (`DEFAULT_LEARNED_EPSILON = 16`)	`dinkydb-math` via `ColdRangeIndex`	Dense sorted, `>= 16` rows	None	Piecewise Geometric Model learned index (`dinkydb_math::PgmIndex`) built with `DEFAULT_LEARNED_EPSILON = 16` only when a column is zero-NULL (`!has_nulls`), monotonically non-decreasing, and has at least `MIN_LEARNED_ROWS = 16` rows.
+RadixSpline	Learned spline (`DEFAULT_RADIX_BITS = 10`, `epsilon = 16`)	`dinkydb-math` via `ColdRangeIndex`	Dense sorted, `>= 16` rows	None	Single-pass spline learned index (`dinkydb_math::RadixSpline`) built alongside `PgmIndex` with `DEFAULT_LEARNED_EPSILON = 16` and `DEFAULT_RADIX_BITS = 10` under the same dense-sorted `>= 16`-row precondition.
+Packed-tile `LIKE` pushdown	`filter_like_text(col_idx, pattern)` / `DictFsstBlock::filter_like`	`dinkydb-pax` / `dinkydb-codec`	`%` and `_` wildcards	None	`PaxTableSegment::filter_like_text` evaluates SQL `LIKE` (`%` and `_` wildcards) directly against each block's `DictFsstBlock::filter_like(pattern)`, matching dictionary entries once instead of decompressing every row string, then filter...
+
+@example
+use dinkydb_pax::{compact_table_to_pax, ColumnSchema, ColumnType};
+
+let schema = vec![
+    ColumnSchema::new("ts", ColumnType::Timestamp),
+    ColumnSchema::new("path", ColumnType::Text),
+];
+let seg = compact_table_to_pax(&engine, "events", schema)?;
+let range = seg.filter_range_i64_with_stats(0, 1_700_000_000, 1_700_003_600)?;
+let hits = seg.filter_like_text(1, "%/api/v2/%")?;
+let rows = seg.materialize_rows(&hits)?;
+
+@diagnostics
+- Call `PaxTableSegment::filter_range_i64_with_stats` to observe `blocks_scanned`, `blocks_skipped_brin`, and `skipped_by_grafite`.
+- Call `PaxTableSegment::raw_size_bytes()`, `encoded_size_bytes()`, `encoded_data_bytes()`, and `compression_ratio()` to measure compression effectiveness.
+- Run `EXPLAIN <SQL>` to confirm `PaxRangePred` and `PaxLikePred` pushdown on PAX-backed tables.
+
+@deltas
+- `PAXS` wire v2 reads legacy v1 (`INT_TAG_LECO_REENCODE = 4`) segments, while newly written segments emit v2 (`INT_TAG_LECO_WIRE = 5` and `DictFsstBlock::encode_wire`).
+- Learned indexes (`PgmIndex`, `RadixSpline`) are intentionally skipped when a column contains NULLs or is unsorted; BRIN and Grafite remain active.
+- See also storage-engine.md for `BufferPool`, `PageKind::PaxColumnar`, and `optimizer` integration, and toml-config.md for runtime profiles.
