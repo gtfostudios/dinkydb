@@ -2,11 +2,12 @@
 
 `dinkydb` is an embedded and server-capable relational database written in Rust. It stores relational tables, columnar PAX segments, JSONB, full-text BM25, Vamana vector, and R-Tree spatial data in a single `.dinky` file with MVCC transactions, BLAKE3 page checksums, and an optional multi-database daemon (`dinky serve`).
 
-This wiki covers the `dinky` CLI, the 13 multi-call [[Companion Wrappers|Companion-Wrappers]], and day-to-day operational guides. Use the sidebar to jump straight to any page, or start with [[Getting Started|Getting-Started]] to initialize a `.dinky` file and run your first query.
+This wiki covers the 12-page SQL Reference manual, the `dinky` CLI, the 13 multi-call [[Companion Wrappers|Companion-Wrappers]], and day-to-day operational guides. Use the sidebar to jump straight to any page, or start with [[Getting Started|Getting-Started]] to initialize a `.dinky` file and run your first query.
 
 ## Where to Start
 
 - New to `dinkydb`? Follow [[Getting Started|Getting-Started]] to build or install the binary, and tune `dinkydb.toml` with [[Configuration and Auto-Tune|Configuration-and-AutoTune]].
+- Looking up SQL syntax, types, functions, or dialect deltas? Start with [[SQL Syntax and Lexical Rules|SQL-Syntax-and-Lexical-Rules]], [[Data Types and Casting|SQL-Data-Types-and-Casting]], [[Scalar Functions|SQL-Scalar-Functions]], [[Native SQL Extensions|SQL-Native-Extensions]], and [[SQL Dialect Compatibility Matrix|SQL-Dialect-Compatibility-Matrix]].
 - Querying interactively or scripting SQL? Use [[dinky-client|dinky-client]], or see [[dinky CLI|dinky-CLI]] and [[Companion Wrappers|Companion-Wrappers]] for the full command suite.
 - Running backups, dumps, checks, or benchmarks? Jump to [[dinkydump]], [[dinkyadmin]], [[dinkycheck]], [[dinkybench]], [[Dump, Restore, and Export|Dump-Restore-and-Export]], and [[Running dinky serve|Running-dinky-serve]].
 - Working with Prolly sync, PAX compaction, migrations, or local knowledge bases? See [[dinkysync]], [[dinkypax]], [[dinky migrate|dinky-migrate]], [[dinkykb]], and [[Sync, Branching, and HTAP Tools|Sync-Branching-and-HTAP-Tools]].

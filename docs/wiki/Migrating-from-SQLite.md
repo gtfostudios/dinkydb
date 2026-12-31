@@ -118,10 +118,12 @@ Strict typing vs SQLite dynamic typing: `dinkydb` enforces declared column types
 ## See Also
 
 - [[Home]]
+- [[SQL Dialect Compatibility Matrix|SQL-Dialect-Compatibility-Matrix]]
+- [[Data Types and Casting|SQL-Data-Types-and-Casting]]
 - [[dinky CLI|dinky-CLI]]
 - [[Companion Wrappers|Companion-Wrappers]]
 - [[Dump, Restore, and Export|Dump-Restore-and-Export]]
 - [[Configuration and Auto-Tune|Configuration-and-AutoTune]]
 - [[Troubleshooting and Diagnostics|Troubleshooting-and-Diagnostics]]
-- [COMPATIBILITY.md](../../COMPATIBILITY.md)
-- [sql-pragmas-settings.md](../reference/sql-pragmas-settings.md)
+- [COMPATIBILITY.md](https://github.com/gtfostudios/dinkydb/blob/main/COMPATIBILITY.md)
+- [sql-pragmas-settings.md](https://github.com/gtfostudios/dinkydb/blob/main/docs/reference/sql-pragmas-settings.md)

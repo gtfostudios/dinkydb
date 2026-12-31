@@ -127,7 +127,7 @@ Missing `legacy-wire-import` feature error: stock `dinky` builds reject `--from-
 
 Passing a hostname instead of an IP address to `--host`: `run_import_wire` parses `--host` as a `SocketAddr` (`<IP:PORT>`, such as `127.0.0.1:3306`), not a DNS hostname. Resolve hostnames first or use `--socket`.
 
-MySQL-specific DDL in `mysqldump` output: clauses such as `ENGINE=InnoDB`, `AUTO_INCREMENT=123`, `DEFAULT CHARSET=utf8mb4`, `COLLATE=...`, or `LOCK TABLES` / `UNLOCK TABLES` should be stripped if they fail replay. Keep standard SQL types and constraints.
+MySQL-specific DDL in `mysqldump` output: table options such as `ENGINE=InnoDB`, `AUTO_INCREMENT=123`, `DEFAULT CHARSET=utf8mb4`, and `COLLATE=...` are accepted and ignored by the parser. Strip `LOCK TABLES` and `UNLOCK TABLES`, which fail replay. Keep standard SQL types and constraints.
 
 Mixing `dinkydb.so` namespace with `PDO`: `dinkydb.so` exposes `DinkyDb\*` classes with zero `PDO`, `PDOStatement`, or `mysqli` aliases. Keep `pdo_mysql` for legacy code paths until callers are updated.
 
@@ -138,11 +138,13 @@ Forgetting `--socket` permissions for `php8.5-fpm`: `dinkydb-rpc.sock` typically
 ## See Also
 
 - [[Home]]
+- [[SQL Dialect Compatibility Matrix|SQL-Dialect-Compatibility-Matrix]]
+- [[Utility, Admin, and EXPLAIN|SQL-Utility-Admin-and-EXPLAIN]]
 - [[dinky CLI|dinky-CLI]]
 - [[Companion Wrappers|Companion-Wrappers]]
 - [[Dump, Restore, and Export|Dump-Restore-and-Export]]
 - [[Running dinky serve|Running-dinky-serve]]
 - [[PHP and FFI Bindings|PHP-and-FFI-Bindings]]
 - [[dinky-client]]
-- [docs/php-extension.md](../php-extension.md)
-- [COMPATIBILITY.md](../../COMPATIBILITY.md)
+- [docs/php-extension.md](https://github.com/gtfostudios/dinkydb/blob/main/docs/php-extension.md)
+- [COMPATIBILITY.md](https://github.com/gtfostudios/dinkydb/blob/main/COMPATIBILITY.md)

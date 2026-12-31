@@ -135,10 +135,11 @@ Live view missing rows on empty base table: empty base tables produce zero mater
 ## See Also
 
 - [[Home]]
+- [[Native SQL Extensions|SQL-Native-Extensions]]
 - [[dinky CLI|dinky-CLI]]
 - [[Sync, Branching, and HTAP Tools|Sync-Branching-and-HTAP-Tools]]
 - [[Configuration and Auto-Tune|Configuration-and-AutoTune]]
 - [[Troubleshooting and Diagnostics|Troubleshooting-and-Diagnostics]]
-- [hybrid-search.md](../reference/hybrid-search.md)
-- [jsonb-shredding.md](../reference/jsonb-shredding.md)
-- [live-views-ivm.md](../reference/live-views-ivm.md)
+- [hybrid-search.md](https://github.com/gtfostudios/dinkydb/blob/main/docs/reference/hybrid-search.md)
+- [jsonb-shredding.md](https://github.com/gtfostudios/dinkydb/blob/main/docs/reference/jsonb-shredding.md)
+- [live-views-ivm.md](https://github.com/gtfostudios/dinkydb/blob/main/docs/reference/live-views-ivm.md)

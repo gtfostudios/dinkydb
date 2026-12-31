@@ -101,6 +101,9 @@ In gateway mode (embedded web UIs sharing `dinky-shell`), local file I/O meta-co
 
 ## See Also
 
+- [[SQL Syntax and Lexical Rules|SQL-Syntax-and-Lexical-Rules]]
+- [[SELECT and Queries|SQL-Queries-and-SELECT]]
+- [[Utility, Admin, and EXPLAIN|SQL-Utility-Admin-and-EXPLAIN]]
 - [[dinky CLI|dinky-CLI]]
 - [[Configuration and Auto-Tune|Configuration-and-AutoTune]]
 - [Full dinky-shell and dinky-client Reference](https://github.com/gtfostudios/dinkydb/blob/main/docs/reference/dinky-shell-client.md)

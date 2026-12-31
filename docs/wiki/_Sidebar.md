@@ -3,6 +3,22 @@
 - [[Getting Started|Getting-Started]]
 - [[Companion Wrappers|Companion-Wrappers]]
 
+### SQL Reference: Core
+- [[SQL Syntax and Lexical Rules|SQL-Syntax-and-Lexical-Rules]]
+- [[Data Types and Casting|SQL-Data-Types-and-Casting]]
+- [[DDL: Tables, Indexes, and Objects|SQL-DDL-Tables-Indexes-and-Objects]]
+- [[SELECT and Queries|SQL-Queries-and-SELECT]]
+- [[DML: INSERT, UPDATE, DELETE|SQL-DML-INSERT-UPDATE-DELETE]]
+- [[Transactions, MVCC, and Locking|SQL-Transactions-MVCC-and-Locking]]
+
+### SQL Reference: Functions & Dialects
+- [[Utility, Admin, and EXPLAIN|SQL-Utility-Admin-and-EXPLAIN]]
+- [[Expressions and Operators|SQL-Expressions-and-Operators]]
+- [[Scalar Functions|SQL-Scalar-Functions]]
+- [[Aggregate and Window Functions|SQL-Aggregate-and-Window-Functions]]
+- [[Native SQL Extensions|SQL-Native-Extensions]]
+- [[SQL Dialect Compatibility Matrix|SQL-Dialect-Compatibility-Matrix]]
+
 ### Command Reference
 - [[dinky CLI|dinky-CLI]]
 - [[dinky-client|dinky-client]]
