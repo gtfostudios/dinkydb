@@ -16,7 +16,7 @@ use dinkydb_core::wal::recover_wal_bytes;
 use dinkydb_io::{verify_page_frame, PageKind};
 #[cfg(unix)]
 use dinkydb_server::DEFAULT_DINKY_RPC_SOCKET;
-use dinkydb_server::{DinkyClient, DEFAULT_DINKY_RPC_PORT};
+use dinkydb_server::{DinkyClient, TlsConfig, DEFAULT_DINKY_RPC_PORT};
 use serde::Serialize;
 
 use crate::ai;
@@ -28,7 +28,10 @@ pub struct RemoteConnArgs {
     pub port: u16,
     pub socket: Option<PathBuf>,
     pub database: Option<String>,
+    pub username: Option<String>,
     pub password: Option<String>,
+    pub tls: bool,
+    pub tls_fingerprint: Option<String>,
     pub timeout_secs: u64,
 }
 
@@ -39,7 +42,10 @@ impl Default for RemoteConnArgs {
             port: DEFAULT_DINKY_RPC_PORT,
             socket: None,
             database: None,
+            username: None,
             password: None,
+            tls: false,
+            tls_fingerprint: None,
             timeout_secs: 15,
         }
     }
@@ -54,28 +60,51 @@ impl RemoteConnArgs {
         } else {
             let addr = resolve_tcp_addr(&self.host, self.port)
                 .map_err(|e| format!("invalid host '{}:{}': {e}", self.host, self.port))?;
-            match DinkyClient::connect_tcp_timeout(addr, Duration::from_secs(self.timeout_secs)) {
-                Ok(c) => c,
-                Err(tcp_err) => {
-                    #[cfg(unix)]
-                    if addr.ip().is_loopback()
-                        && self.port == DEFAULT_DINKY_RPC_PORT
-                        && Path::new(DEFAULT_DINKY_RPC_SOCKET).exists()
-                    {
-                        DinkyClient::connect(DEFAULT_DINKY_RPC_SOCKET)
-                            .map_err(|e| format!("TCP ({tcp_err}) and Unix socket ({e}) failed"))?
-                    } else {
-                        return Err(format!("failed connecting to {addr}: {tcp_err}"));
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        return Err(format!("failed connecting to {addr}: {tcp_err}"));
+            if self.tls || self.tls_fingerprint.is_some() {
+                let tls_cfg = match &self.tls_fingerprint {
+                    Some(fp) => TlsConfig::pinned(fp),
+                    None => TlsConfig::accept_any(),
+                };
+                DinkyClient::connect_tls_timeout(
+                    addr,
+                    Duration::from_secs(self.timeout_secs),
+                    tls_cfg,
+                )
+                .map_err(|e| format!("failed TLS connecting to {addr}: {e}"))?
+            } else {
+                match DinkyClient::connect_tcp_timeout(addr, Duration::from_secs(self.timeout_secs))
+                {
+                    Ok(c) => c,
+                    Err(tcp_err) => {
+                        #[cfg(unix)]
+                        if addr.ip().is_loopback()
+                            && self.port == DEFAULT_DINKY_RPC_PORT
+                            && Path::new(DEFAULT_DINKY_RPC_SOCKET).exists()
+                        {
+                            DinkyClient::connect(DEFAULT_DINKY_RPC_SOCKET).map_err(|e| {
+                                format!("TCP ({tcp_err}) and Unix socket ({e}) failed")
+                            })?
+                        } else {
+                            return Err(format!("failed connecting to {addr}: {tcp_err}"));
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            return Err(format!("failed connecting to {addr}: {tcp_err}"));
+                        }
                     }
                 }
             }
         };
         let _ = client.set_timeout(Some(Duration::from_secs(self.timeout_secs)));
-        if let Some(ref db) = self.database {
+        if let Some(ref user) = self.username {
+            client
+                .authenticate(
+                    user,
+                    self.password.as_deref().unwrap_or(""),
+                    self.database.as_deref(),
+                )
+                .map_err(|e| format!("authentication failed: {e}"))?;
+        } else if let Some(ref db) = self.database {
             client
                 .select_db(db, self.password.as_deref())
                 .map_err(|e| format!("database selection/auth failed: {e}"))?;
@@ -168,6 +197,35 @@ pub fn run_admin(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 conn.database = Some(v.clone());
+                i += 2;
+            }
+            "-u" | "--user" => {
+                let Some(v) = args.get(i + 1) else {
+                    if wants_ai {
+                        ai::print_err("--user requires a username", None);
+                    } else {
+                        eprintln!("error: --user requires a username");
+                    }
+                    return ExitCode::FAILURE;
+                };
+                conn.username = Some(v.clone());
+                i += 2;
+            }
+            "--tls" => {
+                conn.tls = true;
+                i += 1;
+            }
+            "--tls-fingerprint" => {
+                let Some(v) = args.get(i + 1) else {
+                    if wants_ai {
+                        ai::print_err("--tls-fingerprint requires a SHA-256 hex digest", None);
+                    } else {
+                        eprintln!("error: --tls-fingerprint requires a SHA-256 hex digest");
+                    }
+                    return ExitCode::FAILURE;
+                };
+                conn.tls = true;
+                conn.tls_fingerprint = Some(v.clone());
                 i += 2;
             }
             "-p" | "--password" => {

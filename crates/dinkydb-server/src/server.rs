@@ -17,7 +17,7 @@ use std::time::Duration;
 use dinkydb::Database;
 
 use crate::protocol::{write_frame, Request, Response, ServerStats, FRAME_FLAGS_NONE};
-use crate::ServerError;
+use crate::{ClientError, ServerError};
 
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(100);
 const TX_MAX_RETRIES: usize = 8;
@@ -186,7 +186,7 @@ fn handle_connection(stream: UnixStream, db: Arc<Database>, shutdown: Arc<Atomic
                 last_activity = std::time::Instant::now();
                 frame
             }
-            Err(ServerError::Io(ref err))
+            Err(ClientError::Io(ref err))
                 if matches!(
                     err.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
@@ -197,16 +197,16 @@ fn handle_connection(stream: UnixStream, db: Arc<Database>, shutdown: Arc<Atomic
                 }
                 continue;
             }
-            Err(ServerError::Io(ref err)) if err.kind() == io::ErrorKind::Interrupted => {
+            Err(ClientError::Io(ref err)) if err.kind() == io::ErrorKind::Interrupted => {
                 continue;
             }
-            Err(ServerError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(ClientError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
                 break;
             }
-            Err(err @ ServerError::BadMagic)
-            | Err(err @ ServerError::FrameTooLarge { .. })
-            | Err(err @ ServerError::InvalidOpcode(_))
-            | Err(err @ ServerError::ChecksumMismatch) => {
+            Err(err @ ClientError::BadMagic)
+            | Err(err @ ClientError::FrameTooLarge { .. })
+            | Err(err @ ClientError::InvalidOpcode(_))
+            | Err(err @ ClientError::ChecksumMismatch) => {
                 // Report rejection once and close the socket immediately on framing/integrity failure.
                 let _ = send_response(&mut writer, &Response::Err(err.to_string()));
                 break;
@@ -230,7 +230,8 @@ fn handle_connection(stream: UnixStream, db: Arc<Database>, shutdown: Arc<Atomic
 
 fn send_response<W: io::Write>(writer: &mut W, response: &Response) -> Result<(), ServerError> {
     let (op, payload) = response.encode()?;
-    write_frame(writer, op, FRAME_FLAGS_NONE, &payload)
+    write_frame(writer, op, FRAME_FLAGS_NONE, &payload)?;
+    Ok(())
 }
 
 fn dispatch_request(db: &Database, req: Request) -> Response {
@@ -295,7 +296,13 @@ fn dispatch_request(db: &Database, req: Request) -> Response {
         | Request::DropDb { .. }
         | Request::CloneDb { .. }
         | Request::ListSessions
-        | Request::KillSession { .. } => Err(ServerError::Remote(
+        | Request::KillSession { .. }
+        | Request::Authenticate { .. }
+        | Request::ListUsers
+        | Request::CreateUser { .. }
+        | Request::DropUser { .. }
+        | Request::SetPassword { .. }
+        | Request::UpdateUserGrants { .. } => Err(ServerError::Remote(
             "multi-database SQL opcodes require DinkySqlServer RPC listener".into(),
         )),
     };

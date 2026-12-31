@@ -1,21 +1,23 @@
-//! Lean framed binary wire protocol (`DNKY` v2) for `dinkydb` Unix-socket & loopback RPC.
+//! Lean framed binary wire protocol (`DNKY` v2) for `dinkydb` Unix-socket, TCP, and TLS 1.3 RPC.
 //!
 //! Wire header layout (28 bytes, little-endian integers):
 //! `[magic: 4B "DNKY"][payload_len: u32][op: u8][flags: u8][reserved: u16][blake3_tag: 16B]`
 //!
 //! Every frame verifies its payload integrity with `dinkydb_sec::blake3_bytes` and
 //! `dinkydb_sec::ct_eq_fixed`, and rejects oversized frames before allocating payload buffers.
-//! Typed SQL parameter and result rows reuse `dinkydb::encode_row` / `dinkydb::decode_row`
+//! Typed SQL parameter and result rows reuse `dinkydb_core::encode_row` / `decode_row`
 //! so `Int`, `Float`, `Decimal`, `Bool`, `Timestamp`, `Text`, `Blob`, `Uuid`, and `Ip` travel
-//! across the socket without string formatting or SQL literal interpolation.
+//! across the wire without string formatting or SQL literal interpolation.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{Read, Write};
 
-use dinkydb::{decode_row, encode_row, format_unix_utc, Value};
+use dinkydb_core::{decode_row, encode_row, Value};
 use dinkydb_sec::{blake3_bytes, ct_eq_fixed};
 
-use crate::ServerError;
+use crate::time_util::format_unix_utc;
+use crate::ClientError;
 
 /// 4-byte protocol magic prefix.
 pub const FRAME_MAGIC: &[u8; 4] = b"DNKY";
@@ -61,6 +63,13 @@ pub enum Opcode {
     CloneDb = 22,
     ListSessions = 23,
     KillSession = 24,
+    // DNKY v2 Phase 2 multi-user Argon2id authentication & RBAC administration opcodes
+    Authenticate = 25,
+    ListUsers = 26,
+    CreateUser = 27,
+    DropUser = 28,
+    SetPassword = 29,
+    UpdateUserGrants = 30,
     Ok = 128,
     Err = 129,
 }
@@ -93,11 +102,98 @@ impl Opcode {
             22 => Some(Self::CloneDb),
             23 => Some(Self::ListSessions),
             24 => Some(Self::KillSession),
+            25 => Some(Self::Authenticate),
+            26 => Some(Self::ListUsers),
+            27 => Some(Self::CreateUser),
+            28 => Some(Self::DropUser),
+            29 => Some(Self::SetPassword),
+            30 => Some(Self::UpdateUserGrants),
             128 => Some(Self::Ok),
             129 => Some(Self::Err),
             _ => None,
         }
     }
+}
+
+/// Role assigned to a multi-user `dinkydb-server` account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UserRole {
+    /// Full server, user, session, and database administration plus read/write access.
+    Admin,
+    /// Read and write SQL/KV access on granted databases; can rotate own password.
+    ReadWrite,
+    /// Read-only SQL/KV access on granted databases; can rotate own password.
+    ReadOnly,
+}
+
+impl UserRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::ReadWrite => "readwrite",
+            Self::ReadOnly => "readonly",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "admin" | "superuser" | "all" => Some(Self::Admin),
+            "readwrite" | "read_write" | "rw" | "write" => Some(Self::ReadWrite),
+            "readonly" | "read_only" | "ro" | "read" | "select" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+
+    pub fn to_wire_u8(self) -> u8 {
+        match self {
+            Self::Admin => 0,
+            Self::ReadWrite => 1,
+            Self::ReadOnly => 2,
+        }
+    }
+
+    pub fn from_wire_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Admin),
+            1 => Some(Self::ReadWrite),
+            2 => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    #[inline]
+    pub fn can_write(self) -> bool {
+        matches!(self, Self::Admin | Self::ReadWrite)
+    }
+}
+
+impl fmt::Display for UserRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Public user metadata returned by [`Request::ListUsers`] (password hashes are never exposed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInfo {
+    pub username: String,
+    pub role: UserRole,
+    pub databases: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Authenticated session identity returned by [`Request::Authenticate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthSessionInfo {
+    pub username: String,
+    pub role: UserRole,
+    pub databases: Vec<String>,
 }
 
 /// Live client session summary returned by [`Request::ListSessions`].
@@ -150,9 +246,9 @@ impl ServerStats {
         }
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, ServerError> {
+    fn decode(bytes: &[u8]) -> Result<Self, ClientError> {
         if bytes.len() != Self::ENCODED_LEN {
-            return Err(ServerError::MalformedPayload(
+            return Err(ClientError::MalformedPayload(
                 "invalid stats payload length",
             ));
         }
@@ -188,7 +284,8 @@ pub struct DatabaseInfo {
     pub epoch: u64,
 }
 
-/// Server-wide health, cache budget, and query telemetry returned by [`Request::ServerStatus`].
+/// Server-wide health, cache budget, TLS/auth posture, and query telemetry returned by
+/// [`Request::ServerStatus`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FleetServerStatus {
     pub version: String,
@@ -205,6 +302,9 @@ pub struct FleetServerStatus {
     pub total_queries: u64,
     pub checkpoints_run: u64,
     pub open_databases: u64,
+    pub tls_enabled: bool,
+    pub tls_cert_sha256: Option<String>,
+    pub auth_enabled: bool,
 }
 
 /// Typed SQL execution outcome returned by [`Request::QuerySql`] and [`Request::ExecPrepared`].
@@ -240,7 +340,7 @@ pub enum MorselColumn {
         valid_bitmap: Option<Vec<u8>>,
         bits: Vec<u8>,
     },
-    /// Dictionary-deduplicated UTF-8 string lane (`<= 256` unique values; `1` `zend_string` alloc per unique entry in PHP).
+    /// Dictionary-deduplicated UTF-8 string lane (`<= 256` unique values).
     DictText {
         valid_bitmap: Option<Vec<u8>>,
         dict: Vec<String>,
@@ -250,8 +350,8 @@ pub enum MorselColumn {
     Cells(Vec<Value>),
 }
 
-/// Column-oriented resultset payload enabling shape-cloned Zend `HashTable` materialization
-/// and refcounted dictionary `zend_string` deduplication across multi-row queries.
+/// Column-oriented resultset payload enabling shape-cloned `HashTable` materialization
+/// and dictionary string deduplication across multi-row queries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnarMorsel {
     pub columns: Vec<String>,
@@ -267,7 +367,7 @@ const LANE_DICT_TEXT: u8 = 4;
 const LANE_CELLS: u8 = 5;
 
 impl ColumnarMorsel {
-    /// Transposes row-major `ExecResult` rows into compact typed columnar lanes, automatically
+    /// Transposes row-major rows into compact typed columnar lanes, automatically
     /// dictionary-coding repeated `Text` / `Timestamp` columns (`<= 256` distinct entries).
     pub fn from_rows(columns: Vec<String>, rows: Vec<Vec<Value>>) -> Self {
         let row_count = rows.len();
@@ -285,12 +385,12 @@ impl ColumnarMorsel {
         }
     }
 
-    /// Reconstructs row-major `Vec<Vec<Value>>` from columnar lanes (for tests and Rust callers).
-    pub fn to_rows(&self) -> Result<Vec<Vec<Value>>, ServerError> {
+    /// Reconstructs row-major `Vec<Vec<Value>>` from columnar lanes.
+    pub fn to_rows(&self) -> Result<Vec<Vec<Value>>, ClientError> {
         let n = self.row_count as usize;
         let c = self.columns.len();
         if self.lanes.len() != c {
-            return Err(ServerError::MalformedPayload("morsel lane count mismatch"));
+            return Err(ClientError::MalformedPayload("morsel lane count mismatch"));
         }
         let mut rows = vec![vec![Value::Null; c]; n];
         for (ci, lane) in self.lanes.iter().enumerate() {
@@ -303,7 +403,7 @@ impl ColumnarMorsel {
                     let mut vi = 0usize;
                     for (ri, row) in rows.iter_mut().enumerate() {
                         if bitmap_is_valid(valid_bitmap.as_deref(), ri) {
-                            let v = *values.get(vi).ok_or(ServerError::MalformedPayload(
+                            let v = *values.get(vi).ok_or(ClientError::MalformedPayload(
                                 "truncated int64 morsel lane",
                             ))?;
                             row[ci] = Value::Int(v);
@@ -318,7 +418,7 @@ impl ColumnarMorsel {
                     let mut vi = 0usize;
                     for (ri, row) in rows.iter_mut().enumerate() {
                         if bitmap_is_valid(valid_bitmap.as_deref(), ri) {
-                            let v = *values.get(vi).ok_or(ServerError::MalformedPayload(
+                            let v = *values.get(vi).ok_or(ClientError::MalformedPayload(
                                 "truncated float64 morsel lane",
                             ))?;
                             row[ci] = Value::Float(v);
@@ -330,7 +430,7 @@ impl ColumnarMorsel {
                     let mut vi = 0usize;
                     for (ri, row) in rows.iter_mut().enumerate() {
                         if bitmap_is_valid(valid_bitmap.as_deref(), ri) {
-                            let byte = *bits.get(vi / 8).ok_or(ServerError::MalformedPayload(
+                            let byte = *bits.get(vi / 8).ok_or(ClientError::MalformedPayload(
                                 "truncated bool morsel lane",
                             ))?;
                             let b = ((byte >> (vi % 8)) & 1) != 0;
@@ -349,11 +449,11 @@ impl ColumnarMorsel {
                         if bitmap_is_valid(valid_bitmap.as_deref(), ri) {
                             let code = *codes
                                 .get(vi)
-                                .ok_or(ServerError::MalformedPayload("truncated dict code lane"))?
+                                .ok_or(ClientError::MalformedPayload("truncated dict code lane"))?
                                 as usize;
                             let s = dict
                                 .get(code)
-                                .ok_or(ServerError::MalformedPayload("out-of-bounds dict code"))?;
+                                .ok_or(ClientError::MalformedPayload("out-of-bounds dict code"))?;
                             row[ci] = Value::Text(s.clone());
                             vi += 1;
                         }
@@ -361,7 +461,7 @@ impl ColumnarMorsel {
                 }
                 MorselColumn::Cells(cells) => {
                     if cells.len() != n {
-                        return Err(ServerError::MalformedPayload(
+                        return Err(ClientError::MalformedPayload(
                             "cells morsel lane row mismatch",
                         ));
                     }
@@ -530,7 +630,6 @@ fn encode_morsel_column(rows: &[Vec<Value>], ci: usize, row_count: usize) -> Mor
                 }
             }
 
-            // Use dictionary lane whenever strings actually repeat (`unique * 2 <= non_null` or `unique + 4 <= non_null`).
             if !overflow && (dict.len() * 2 <= non_null || dict.len() + 4 <= non_null) {
                 return MorselColumn::DictText {
                     valid_bitmap: build_bitmap(),
@@ -627,6 +726,31 @@ pub enum Request {
     KillSession {
         conn_id: u32,
     },
+    Authenticate {
+        username: String,
+        password: String,
+        db_name: Option<String>,
+    },
+    ListUsers,
+    CreateUser {
+        username: String,
+        password: String,
+        role: UserRole,
+        databases: Vec<String>,
+    },
+    DropUser {
+        username: String,
+        if_exists: bool,
+    },
+    SetPassword {
+        username: Option<String>,
+        new_password: String,
+    },
+    UpdateUserGrants {
+        username: String,
+        role: Option<UserRole>,
+        databases: Vec<String>,
+    },
 }
 
 /// Owned key-value row returned from range scans.
@@ -651,6 +775,8 @@ pub enum Response {
     Cloned { tables: u64, entries: u64 },
     Sessions(Vec<SessionInfo>),
     Killed(bool),
+    AuthOk(AuthSessionInfo),
+    Users(Vec<UserInfo>),
     Err(String),
 }
 
@@ -672,6 +798,8 @@ const RESP_SQL_MORSEL: u8 = 13;
 const RESP_CLONED: u8 = 14;
 const RESP_SESSIONS: u8 = 15;
 const RESP_KILLED: u8 = 16;
+const RESP_AUTH_OK: u8 = 17;
+const RESP_USERS: u8 = 18;
 
 /// Computes the truncated 16-byte BLAKE3 integrity tag for a frame payload.
 #[inline]
@@ -688,9 +816,9 @@ pub fn write_frame<W: Write>(
     op: Opcode,
     flags: u8,
     payload: &[u8],
-) -> Result<(), ServerError> {
+) -> Result<(), ClientError> {
     if payload.len() > MAX_FRAME_BYTES {
-        return Err(ServerError::FrameTooLarge {
+        return Err(ClientError::FrameTooLarge {
             len: payload.len(),
             max: MAX_FRAME_BYTES,
         });
@@ -720,7 +848,7 @@ pub fn write_frame_adaptive<W: Write>(
     op: Opcode,
     payload: &[u8],
     allow_lz4: bool,
-) -> Result<(), ServerError> {
+) -> Result<(), ClientError> {
     if allow_lz4 && payload.len() >= ADAPTIVE_LZ4_MIN_BYTES && payload.len() <= MAX_FRAME_BYTES {
         let framed = dinkydb_codec::lz4::compress_block(payload);
         if framed.len() < payload.len() - (payload.len() / 8) {
@@ -735,22 +863,22 @@ pub fn write_frame_adaptive<W: Write>(
 pub fn read_frame_into<R: Read>(
     reader: &mut R,
     buf: &mut Vec<u8>,
-) -> Result<(Opcode, u8), ServerError> {
+) -> Result<(Opcode, u8), ClientError> {
     // 1. Read and validate fixed header before sizing payload memory.
     let mut header = [0u8; FRAME_HEADER_LEN];
     reader.read_exact(&mut header)?;
 
     if &header[0..4] != FRAME_MAGIC {
-        return Err(ServerError::BadMagic);
+        return Err(ClientError::BadMagic);
     }
     let payload_len = u32::from_le_bytes(header[4..8].try_into().expect("4-byte len")) as usize;
     if payload_len > MAX_FRAME_BYTES {
-        return Err(ServerError::FrameTooLarge {
+        return Err(ClientError::FrameTooLarge {
             len: payload_len,
             max: MAX_FRAME_BYTES,
         });
     }
-    let op = Opcode::from_u8(header[8]).ok_or(ServerError::InvalidOpcode(header[8]))?;
+    let op = Opcode::from_u8(header[8]).ok_or(ClientError::InvalidOpcode(header[8]))?;
     let flags = header[9];
     let stored_tag: [u8; 16] = header[12..28].try_into().expect("16-byte tag");
 
@@ -766,7 +894,7 @@ pub fn read_frame_into<R: Read>(
     // 3. Authenticate payload integrity in constant time BEFORE any decompression.
     let expected_tag = frame_blake3_tag(buf);
     if !ct_eq_fixed(&stored_tag, &expected_tag) {
-        return Err(ServerError::ChecksumMismatch);
+        return Err(ClientError::ChecksumMismatch);
     }
 
     // 4. Bomb-capped LZ4 decompression via dinkydb_codec::lz4 when FRAME_FLAG_LZ4 is set.
@@ -774,13 +902,13 @@ pub fn read_frame_into<R: Read>(
         let decompressed = dinkydb_codec::lz4::decompress_block(buf, MAX_FRAME_BYTES).map_err(
             |err| match err {
                 dinkydb_codec::lz4::Lz4Error::TruncatedHeader => {
-                    ServerError::MalformedPayload("truncated lz4 frame header")
+                    ClientError::MalformedPayload("truncated lz4 frame header")
                 }
                 dinkydb_codec::lz4::Lz4Error::BombExceeded { declared, max } => {
-                    ServerError::FrameTooLarge { len: declared, max }
+                    ClientError::FrameTooLarge { len: declared, max }
                 }
                 dinkydb_codec::lz4::Lz4Error::DecodeFailed(_) => {
-                    ServerError::MalformedPayload("lz4 decompression failed")
+                    ClientError::MalformedPayload("lz4 decompression failed")
                 }
             },
         )?;
@@ -791,11 +919,7 @@ pub fn read_frame_into<R: Read>(
 }
 
 /// Reads and authenticates one binary frame from `reader`.
-///
-/// Enforces [`MAX_FRAME_BYTES`] before allocating the payload buffer, verifies the
-/// 16-byte BLAKE3 tag in constant time via `dinkydb_sec::ct_eq_fixed`, and transparently
-/// decompresses bomb-capped `FRAME_FLAG_LZ4` payloads.
-pub fn read_frame<R: Read>(reader: &mut R) -> Result<(Opcode, u8, Vec<u8>), ServerError> {
+pub fn read_frame<R: Read>(reader: &mut R) -> Result<(Opcode, u8, Vec<u8>), ClientError> {
     let mut payload = Vec::new();
     let (op, flags) = read_frame_into(reader, &mut payload)?;
     Ok((op, flags, payload))
@@ -803,7 +927,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<(Opcode, u8, Vec<u8>), Serv
 
 impl Request {
     /// Serializes a request into its wire opcode and payload bytes.
-    pub fn encode(&self) -> Result<(Opcode, Vec<u8>), ServerError> {
+    pub fn encode(&self) -> Result<(Opcode, Vec<u8>), ClientError> {
         let mut buf = Vec::new();
         let op = match self {
             Self::Ping => Opcode::Ping,
@@ -904,9 +1028,82 @@ impl Request {
                 buf.extend_from_slice(&conn_id.to_le_bytes());
                 Opcode::KillSession
             }
+            Self::Authenticate {
+                username,
+                password,
+                db_name,
+            } => {
+                put_str(&mut buf, username)?;
+                put_str(&mut buf, password)?;
+                match db_name {
+                    Some(db) => {
+                        buf.push(1);
+                        put_str(&mut buf, db)?;
+                    }
+                    None => buf.push(0),
+                }
+                Opcode::Authenticate
+            }
+            Self::ListUsers => Opcode::ListUsers,
+            Self::CreateUser {
+                username,
+                password,
+                role,
+                databases,
+            } => {
+                put_str(&mut buf, username)?;
+                put_str(&mut buf, password)?;
+                buf.push(role.to_wire_u8());
+                put_len(&mut buf, databases.len())?;
+                for db in databases {
+                    put_str(&mut buf, db)?;
+                }
+                Opcode::CreateUser
+            }
+            Self::DropUser {
+                username,
+                if_exists,
+            } => {
+                put_str(&mut buf, username)?;
+                buf.push(u8::from(*if_exists));
+                Opcode::DropUser
+            }
+            Self::SetPassword {
+                username,
+                new_password,
+            } => {
+                match username {
+                    Some(u) => {
+                        buf.push(1);
+                        put_str(&mut buf, u)?;
+                    }
+                    None => buf.push(0),
+                }
+                put_str(&mut buf, new_password)?;
+                Opcode::SetPassword
+            }
+            Self::UpdateUserGrants {
+                username,
+                role,
+                databases,
+            } => {
+                put_str(&mut buf, username)?;
+                match role {
+                    Some(r) => {
+                        buf.push(1);
+                        buf.push(r.to_wire_u8());
+                    }
+                    None => buf.push(0),
+                }
+                put_len(&mut buf, databases.len())?;
+                for db in databases {
+                    put_str(&mut buf, db)?;
+                }
+                Opcode::UpdateUserGrants
+            }
         };
         if buf.len() > MAX_FRAME_BYTES {
-            return Err(ServerError::FrameTooLarge {
+            return Err(ClientError::FrameTooLarge {
                 len: buf.len(),
                 max: MAX_FRAME_BYTES,
             });
@@ -915,7 +1112,7 @@ impl Request {
     }
 
     /// Decodes a request from its wire opcode and authenticated payload bytes.
-    pub fn decode(op: Opcode, payload: &[u8]) -> Result<Self, ServerError> {
+    pub fn decode(op: Opcode, payload: &[u8]) -> Result<Self, ClientError> {
         let mut cursor = Cursor::new(payload);
         let req = match op {
             Opcode::Ping => Self::Ping,
@@ -948,7 +1145,7 @@ impl Request {
                 let auth_token = match cursor.take_u8()? {
                     0 => None,
                     1 => Some(cursor.take_str()?),
-                    _ => return Err(ServerError::MalformedPayload("invalid auth option tag")),
+                    _ => return Err(ClientError::MalformedPayload("invalid auth option tag")),
                 };
                 Self::SelectDb {
                     db_name,
@@ -1004,8 +1201,77 @@ impl Request {
             Opcode::KillSession => Self::KillSession {
                 conn_id: cursor.take_u32()?,
             },
+            Opcode::Authenticate => {
+                let username = cursor.take_str()?;
+                let password = cursor.take_str()?;
+                let db_name = match cursor.take_u8()? {
+                    0 => None,
+                    1 => Some(cursor.take_str()?),
+                    _ => return Err(ClientError::MalformedPayload("invalid db option tag")),
+                };
+                Self::Authenticate {
+                    username,
+                    password,
+                    db_name,
+                }
+            }
+            Opcode::ListUsers => Self::ListUsers,
+            Opcode::CreateUser => {
+                let username = cursor.take_str()?;
+                let password = cursor.take_str()?;
+                let role = UserRole::from_wire_u8(cursor.take_u8()?)
+                    .ok_or(ClientError::MalformedPayload("invalid user role tag"))?;
+                let count = cursor.take_len()?;
+                let mut databases = Vec::with_capacity(count.min(cursor.remaining() / 4));
+                for _ in 0..count {
+                    databases.push(cursor.take_str()?);
+                }
+                Self::CreateUser {
+                    username,
+                    password,
+                    role,
+                    databases,
+                }
+            }
+            Opcode::DropUser => Self::DropUser {
+                username: cursor.take_str()?,
+                if_exists: cursor.take_u8()? != 0,
+            },
+            Opcode::SetPassword => {
+                let username = match cursor.take_u8()? {
+                    0 => None,
+                    1 => Some(cursor.take_str()?),
+                    _ => return Err(ClientError::MalformedPayload("invalid user option tag")),
+                };
+                let new_password = cursor.take_str()?;
+                Self::SetPassword {
+                    username,
+                    new_password,
+                }
+            }
+            Opcode::UpdateUserGrants => {
+                let username = cursor.take_str()?;
+                let role = match cursor.take_u8()? {
+                    0 => None,
+                    1 => Some(
+                        UserRole::from_wire_u8(cursor.take_u8()?)
+                            .ok_or(ClientError::MalformedPayload("invalid user role tag"))?,
+                    ),
+                    _ => return Err(ClientError::MalformedPayload("invalid role option tag")),
+                };
+                let count = cursor.take_len()?;
+                let mut databases = Vec::with_capacity(count.min(cursor.remaining() / 4));
+                for _ in 0..count {
+                    databases.push(cursor.take_str()?);
+                }
+                Self::UpdateUserGrants {
+                    username,
+                    role,
+                    databases,
+                }
+            }
             Opcode::Ok | Opcode::Err => {
-                return Err(ServerError::InvalidOpcode(op as u8));
+                return Err(ClientError::InvalidOpcode(op as u8));
             }
         };
         cursor.finish()?;
@@ -1015,7 +1281,7 @@ impl Request {
 
 impl Response {
     /// Serializes a response into its wire opcode and payload bytes.
-    pub fn encode(&self) -> Result<(Opcode, Vec<u8>), ServerError> {
+    pub fn encode(&self) -> Result<(Opcode, Vec<u8>), ClientError> {
         let mut buf = Vec::new();
         let op = match self {
             Self::Ok => {
@@ -1127,6 +1393,16 @@ impl Response {
                 ] {
                     buf.extend_from_slice(&val.to_le_bytes());
                 }
+                // Trailing Phase 2 TLS & auth metadata (decoded optionally for forward/backward compat).
+                buf.push(u8::from(st.tls_enabled));
+                match &st.tls_cert_sha256 {
+                    Some(fp) => {
+                        buf.push(1);
+                        put_str(&mut buf, fp)?;
+                    }
+                    None => buf.push(0),
+                }
+                buf.push(u8::from(st.auth_enabled));
                 Opcode::Ok
             }
             Self::SqlScalar(opt_val) => {
@@ -1176,13 +1452,38 @@ impl Response {
                 buf.push(u8::from(*killed));
                 Opcode::Ok
             }
+            Self::AuthOk(info) => {
+                buf.push(RESP_AUTH_OK);
+                put_str(&mut buf, &info.username)?;
+                buf.push(info.role.to_wire_u8());
+                put_len(&mut buf, info.databases.len())?;
+                for db in &info.databases {
+                    put_str(&mut buf, db)?;
+                }
+                Opcode::Ok
+            }
+            Self::Users(users) => {
+                buf.push(RESP_USERS);
+                put_len(&mut buf, users.len())?;
+                for u in users {
+                    put_str(&mut buf, &u.username)?;
+                    buf.push(u.role.to_wire_u8());
+                    put_len(&mut buf, u.databases.len())?;
+                    for db in &u.databases {
+                        put_str(&mut buf, db)?;
+                    }
+                    buf.extend_from_slice(&u.created_at.to_le_bytes());
+                    buf.extend_from_slice(&u.updated_at.to_le_bytes());
+                }
+                Opcode::Ok
+            }
             Self::Err(msg) => {
                 put_str(&mut buf, msg)?;
                 Opcode::Err
             }
         };
         if buf.len() > MAX_FRAME_BYTES {
-            return Err(ServerError::FrameTooLarge {
+            return Err(ClientError::FrameTooLarge {
                 len: buf.len(),
                 max: MAX_FRAME_BYTES,
             });
@@ -1191,7 +1492,7 @@ impl Response {
     }
 
     /// Decodes a response from its wire opcode and authenticated payload bytes.
-    pub fn decode(op: Opcode, payload: &[u8]) -> Result<Self, ServerError> {
+    pub fn decode(op: Opcode, payload: &[u8]) -> Result<Self, ClientError> {
         let mut cursor = Cursor::new(payload);
         let resp = match op {
             Opcode::Err => Self::Err(cursor.take_str()?),
@@ -1213,7 +1514,7 @@ impl Response {
                         match present {
                             0 => Self::Value(None),
                             1 => Self::Value(Some(cursor.take_bytes()?)),
-                            _ => return Err(ServerError::MalformedPayload("invalid option tag")),
+                            _ => return Err(ClientError::MalformedPayload("invalid option tag")),
                         }
                     }
                     RESP_ROWS => {
@@ -1300,6 +1601,23 @@ impl Response {
                         let total_queries = cursor.take_u64()?;
                         let checkpoints_run = cursor.take_u64()?;
                         let open_databases = cursor.take_u64()?;
+                        let (tls_enabled, tls_cert_sha256, auth_enabled) = if cursor.remaining() > 0
+                        {
+                            let tls = cursor.take_u8()? != 0;
+                            let fp = match cursor.take_u8()? {
+                                0 => None,
+                                1 => Some(cursor.take_str()?),
+                                _ => {
+                                    return Err(ClientError::MalformedPayload(
+                                        "invalid tls fingerprint tag",
+                                    ));
+                                }
+                            };
+                            let auth = cursor.take_u8()? != 0;
+                            (tls, fp, auth)
+                        } else {
+                            (false, None, false)
+                        };
                         Self::ServerStatus(FleetServerStatus {
                             version,
                             uptime_secs,
@@ -1315,6 +1633,9 @@ impl Response {
                             total_queries,
                             checkpoints_run,
                             open_databases,
+                            tls_enabled,
+                            tls_cert_sha256,
+                            auth_enabled,
                         })
                     }
                     RESP_SQL_SCALAR => match cursor.take_u8()? {
@@ -1324,7 +1645,7 @@ impl Response {
                             let vals = decode_row(&raw)?;
                             Self::SqlScalar(vals.into_iter().next())
                         }
-                        _ => return Err(ServerError::MalformedPayload("invalid scalar presence")),
+                        _ => return Err(ClientError::MalformedPayload("invalid scalar presence")),
                     },
                     RESP_SQL_MORSEL => {
                         let col_count = cursor.take_len()?;
@@ -1369,18 +1690,58 @@ impl Response {
                         Self::Sessions(sessions)
                     }
                     RESP_KILLED => Self::Killed(cursor.take_u8()? != 0),
-                    _ => return Err(ServerError::MalformedPayload("unknown response tag")),
+                    RESP_AUTH_OK => {
+                        let username = cursor.take_str()?;
+                        let role = UserRole::from_wire_u8(cursor.take_u8()?)
+                            .ok_or(ClientError::MalformedPayload("invalid auth role tag"))?;
+                        let count = cursor.take_len()?;
+                        let mut databases = Vec::with_capacity(count.min(cursor.remaining() / 4));
+                        for _ in 0..count {
+                            databases.push(cursor.take_str()?);
+                        }
+                        Self::AuthOk(AuthSessionInfo {
+                            username,
+                            role,
+                            databases,
+                        })
+                    }
+                    RESP_USERS => {
+                        let count = cursor.take_len()?;
+                        let mut users = Vec::with_capacity(count.min(cursor.remaining() / 20));
+                        for _ in 0..count {
+                            let username = cursor.take_str()?;
+                            let role = UserRole::from_wire_u8(cursor.take_u8()?)
+                                .ok_or(ClientError::MalformedPayload("invalid user role tag"))?;
+                            let db_count = cursor.take_len()?;
+                            let mut databases =
+                                Vec::with_capacity(db_count.min(cursor.remaining() / 4));
+                            for _ in 0..db_count {
+                                databases.push(cursor.take_str()?);
+                            }
+                            let created_at = cursor.take_i64()?;
+                            let updated_at = cursor.take_i64()?;
+                            users.push(UserInfo {
+                                username,
+                                role,
+                                databases,
+                                created_at,
+                                updated_at,
+                            });
+                        }
+                        Self::Users(users)
+                    }
+                    _ => return Err(ClientError::MalformedPayload("unknown response tag")),
                 }
             }
-            _ => return Err(ServerError::InvalidOpcode(op as u8)),
+            _ => return Err(ClientError::InvalidOpcode(op as u8)),
         };
         cursor.finish()?;
         Ok(resp)
     }
 }
 
-fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), ServerError> {
-    let v = u32::try_from(len).map_err(|_| ServerError::FrameTooLarge {
+fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), ClientError> {
+    let v = u32::try_from(len).map_err(|_| ClientError::FrameTooLarge {
         len,
         max: MAX_FRAME_BYTES,
     })?;
@@ -1388,17 +1749,17 @@ fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), ServerError> {
     Ok(())
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ServerError> {
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ClientError> {
     put_len(out, bytes.len())?;
     out.extend_from_slice(bytes);
     Ok(())
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), ServerError> {
+fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), ClientError> {
     put_bytes(out, s.as_bytes())
 }
 
-fn put_opt_bitmap(out: &mut Vec<u8>, bm: &Option<Vec<u8>>) -> Result<(), ServerError> {
+fn put_opt_bitmap(out: &mut Vec<u8>, bm: &Option<Vec<u8>>) -> Result<(), ClientError> {
     match bm {
         None => {
             out.push(0);
@@ -1414,19 +1775,19 @@ fn put_opt_bitmap(out: &mut Vec<u8>, bm: &Option<Vec<u8>>) -> Result<(), ServerE
 fn take_opt_bitmap(
     cursor: &mut Cursor<'_>,
     row_count: usize,
-) -> Result<Option<Vec<u8>>, ServerError> {
+) -> Result<Option<Vec<u8>>, ClientError> {
     match cursor.take_u8()? {
         0 => Ok(None),
         1 => {
             let bytes = cursor.take_bytes()?;
             if bytes.len() != row_count.div_ceil(8) {
-                return Err(ServerError::MalformedPayload(
+                return Err(ClientError::MalformedPayload(
                     "invalid validity bitmap length",
                 ));
             }
             Ok(Some(bytes))
         }
-        _ => Err(ServerError::MalformedPayload(
+        _ => Err(ClientError::MalformedPayload(
             "invalid validity bitmap flag",
         )),
     }
@@ -1441,7 +1802,7 @@ fn count_valid_rows(bm: &Option<Vec<u8>>, row_count: usize) -> usize {
     }
 }
 
-fn encode_morsel_lane(out: &mut Vec<u8>, lane: &MorselColumn) -> Result<(), ServerError> {
+fn encode_morsel_lane(out: &mut Vec<u8>, lane: &MorselColumn) -> Result<(), ClientError> {
     match lane {
         MorselColumn::AllNull => {
             out.push(LANE_ALL_NULL);
@@ -1499,19 +1860,19 @@ fn encode_morsel_lane(out: &mut Vec<u8>, lane: &MorselColumn) -> Result<(), Serv
 fn decode_morsel_lane(
     cursor: &mut Cursor<'_>,
     row_count: usize,
-) -> Result<MorselColumn, ServerError> {
+) -> Result<MorselColumn, ClientError> {
     match cursor.take_u8()? {
         LANE_ALL_NULL => Ok(MorselColumn::AllNull),
         LANE_INT64 => {
             let valid_bitmap = take_opt_bitmap(cursor, row_count)?;
             let count = cursor.take_len()?;
             if count != count_valid_rows(&valid_bitmap, row_count) {
-                return Err(ServerError::MalformedPayload("int64 lane count mismatch"));
+                return Err(ClientError::MalformedPayload("int64 lane count mismatch"));
             }
             let raw = cursor.take_fixed(
                 count
                     .checked_mul(8)
-                    .ok_or(ServerError::MalformedPayload("int64 lane byte overflow"))?,
+                    .ok_or(ClientError::MalformedPayload("int64 lane byte overflow"))?,
             )?;
             let mut values = Vec::with_capacity(count);
             for chunk in raw.as_chunks::<8>().0 {
@@ -1526,12 +1887,12 @@ fn decode_morsel_lane(
             let valid_bitmap = take_opt_bitmap(cursor, row_count)?;
             let count = cursor.take_len()?;
             if count != count_valid_rows(&valid_bitmap, row_count) {
-                return Err(ServerError::MalformedPayload("float64 lane count mismatch"));
+                return Err(ClientError::MalformedPayload("float64 lane count mismatch"));
             }
             let raw = cursor.take_fixed(
                 count
                     .checked_mul(8)
-                    .ok_or(ServerError::MalformedPayload("float64 lane byte overflow"))?,
+                    .ok_or(ClientError::MalformedPayload("float64 lane byte overflow"))?,
             )?;
             let mut values = Vec::with_capacity(count);
             for chunk in raw.as_chunks::<8>().0 {
@@ -1547,7 +1908,7 @@ fn decode_morsel_lane(
             let expected_valid = count_valid_rows(&valid_bitmap, row_count);
             let bits = cursor.take_bytes()?;
             if bits.len() != expected_valid.div_ceil(8) {
-                return Err(ServerError::MalformedPayload(
+                return Err(ClientError::MalformedPayload(
                     "bool lane bit length mismatch",
                 ));
             }
@@ -1558,7 +1919,7 @@ fn decode_morsel_lane(
             let expected_valid = count_valid_rows(&valid_bitmap, row_count);
             let dict_len = cursor.take_len()?;
             if dict_len > 256 {
-                return Err(ServerError::MalformedPayload(
+                return Err(ClientError::MalformedPayload(
                     "dict lane exceeds 256 entries",
                 ));
             }
@@ -1568,10 +1929,10 @@ fn decode_morsel_lane(
             }
             let codes = cursor.take_bytes()?;
             if codes.len() != expected_valid {
-                return Err(ServerError::MalformedPayload("dict codes length mismatch"));
+                return Err(ClientError::MalformedPayload("dict codes length mismatch"));
             }
             if codes.iter().any(|&c| (c as usize) >= dict_len) {
-                return Err(ServerError::MalformedPayload("dict code out of bounds"));
+                return Err(ClientError::MalformedPayload("dict code out of bounds"));
             }
             Ok(MorselColumn::DictText {
                 valid_bitmap,
@@ -1583,11 +1944,11 @@ fn decode_morsel_lane(
             let raw = cursor.take_bytes()?;
             let cells = decode_row(&raw)?;
             if cells.len() != row_count {
-                return Err(ServerError::MalformedPayload("cells lane count mismatch"));
+                return Err(ClientError::MalformedPayload("cells lane count mismatch"));
             }
             Ok(MorselColumn::Cells(cells))
         }
-        _ => Err(ServerError::MalformedPayload("unknown morsel lane tag")),
+        _ => Err(ClientError::MalformedPayload("unknown morsel lane tag")),
     }
 }
 
@@ -1605,60 +1966,145 @@ impl<'a> Cursor<'a> {
         self.buf.len().saturating_sub(self.pos)
     }
 
-    fn take_u8(&mut self) -> Result<u8, ServerError> {
+    fn take_u8(&mut self) -> Result<u8, ClientError> {
         let Some(&b) = self.buf.get(self.pos) else {
-            return Err(ServerError::MalformedPayload("truncated u8"));
+            return Err(ClientError::MalformedPayload("truncated u8"));
         };
         self.pos += 1;
         Ok(b)
     }
 
-    fn take_u16(&mut self) -> Result<u16, ServerError> {
+    fn take_u16(&mut self) -> Result<u16, ClientError> {
         let slice = self.take_fixed(2)?;
         Ok(u16::from_le_bytes(slice.try_into().expect("2-byte u16")))
     }
 
-    fn take_u32(&mut self) -> Result<u32, ServerError> {
+    fn take_u32(&mut self) -> Result<u32, ClientError> {
         let slice = self.take_fixed(4)?;
         Ok(u32::from_le_bytes(slice.try_into().expect("4-byte u32")))
     }
 
-    fn take_u64(&mut self) -> Result<u64, ServerError> {
+    fn take_u64(&mut self) -> Result<u64, ClientError> {
         let slice = self.take_fixed(8)?;
         Ok(u64::from_le_bytes(slice.try_into().expect("8-byte u64")))
     }
 
-    fn take_len(&mut self) -> Result<usize, ServerError> {
+    fn take_i64(&mut self) -> Result<i64, ClientError> {
+        let slice = self.take_fixed(8)?;
+        Ok(i64::from_le_bytes(slice.try_into().expect("8-byte i64")))
+    }
+
+    fn take_len(&mut self) -> Result<usize, ClientError> {
         Ok(self.take_u32()? as usize)
     }
 
-    fn take_fixed(&mut self, len: usize) -> Result<&'a [u8], ServerError> {
+    fn take_fixed(&mut self, len: usize) -> Result<&'a [u8], ClientError> {
         let end = self
             .pos
             .checked_add(len)
-            .ok_or(ServerError::MalformedPayload("cursor overflow"))?;
+            .ok_or(ClientError::MalformedPayload("cursor overflow"))?;
         if end > self.buf.len() {
-            return Err(ServerError::MalformedPayload("truncated payload"));
+            return Err(ClientError::MalformedPayload("truncated payload"));
         }
         let slice = &self.buf[self.pos..end];
         self.pos = end;
         Ok(slice)
     }
 
-    fn take_bytes(&mut self) -> Result<Vec<u8>, ServerError> {
+    fn take_bytes(&mut self) -> Result<Vec<u8>, ClientError> {
         let len = self.take_len()?;
         Ok(self.take_fixed(len)?.to_vec())
     }
 
-    fn take_str(&mut self) -> Result<String, ServerError> {
+    fn take_str(&mut self) -> Result<String, ClientError> {
         let bytes = self.take_bytes()?;
-        String::from_utf8(bytes).map_err(|_| ServerError::MalformedPayload("invalid utf-8 string"))
+        String::from_utf8(bytes).map_err(|_| ClientError::MalformedPayload("invalid utf-8 string"))
     }
 
-    fn finish(self) -> Result<(), ServerError> {
+    fn finish(self) -> Result<(), ClientError> {
         if self.pos != self.buf.len() {
-            return Err(ServerError::MalformedPayload("trailing payload bytes"));
+            return Err(ClientError::MalformedPayload("trailing payload bytes"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase2_auth_and_user_opcodes_roundtrip() {
+        let reqs = vec![
+            Request::Authenticate {
+                username: "alice".into(),
+                password: "secret".into(),
+                db_name: Some("app".into()),
+            },
+            Request::ListUsers,
+            Request::CreateUser {
+                username: "bob".into(),
+                password: "pw".into(),
+                role: UserRole::ReadWrite,
+                databases: vec!["app".into(), "logs".into()],
+            },
+            Request::DropUser {
+                username: "bob".into(),
+                if_exists: true,
+            },
+            Request::SetPassword {
+                username: Some("alice".into()),
+                new_password: "newpw".into(),
+            },
+            Request::UpdateUserGrants {
+                username: "alice".into(),
+                role: Some(UserRole::Admin),
+                databases: vec!["*".into()],
+            },
+        ];
+        for r in reqs {
+            let (op, bytes) = r.encode().unwrap();
+            let dec = Request::decode(op, &bytes).unwrap();
+            assert_eq!(r, dec);
+        }
+
+        let resps = vec![
+            Response::AuthOk(AuthSessionInfo {
+                username: "alice".into(),
+                role: UserRole::Admin,
+                databases: vec!["*".into()],
+            }),
+            Response::Users(vec![UserInfo {
+                username: "alice".into(),
+                role: UserRole::Admin,
+                databases: vec!["*".into()],
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_123,
+            }]),
+            Response::ServerStatus(FleetServerStatus {
+                version: "0.4.3".into(),
+                uptime_secs: 10,
+                buffer_pool_mib: 64,
+                cached_pages: 4,
+                capacity_pages: 100,
+                swizzled_nodes: 2,
+                max_swizzled_nodes: 32,
+                active_connections: 1,
+                max_connections: 64,
+                total_connections: 5,
+                rejected_connections: 0,
+                total_queries: 12,
+                checkpoints_run: 1,
+                open_databases: 1,
+                tls_enabled: true,
+                tls_cert_sha256: Some("a".repeat(64)),
+                auth_enabled: true,
+            }),
+        ];
+        for r in resps {
+            let (op, bytes) = r.encode().unwrap();
+            let dec = Response::decode(op, &bytes).unwrap();
+            assert_eq!(r, dec);
+        }
     }
 }

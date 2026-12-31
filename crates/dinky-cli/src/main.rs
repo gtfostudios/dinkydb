@@ -28,7 +28,9 @@ use std::time::Instant;
 use dinkydb::{Database, DinkyConfig, ExecResult, IsolationMode, NamedProfile};
 #[cfg(unix)]
 use dinkydb_server::DinkyServer;
-use dinkydb_server::{DinkySqlServer, SqlServerConfig, DEFAULT_DINKY_PORT, DEFAULT_DINKY_RPC_PORT};
+use dinkydb_server::{
+    DinkySqlServer, ServerTlsConfig, SqlServerConfig, DEFAULT_DINKY_PORT, DEFAULT_DINKY_RPC_PORT,
+};
 
 #[cfg(feature = "legacy-file-import")]
 use dinkydb_server::{convert_from_legacy_file, convert_to_legacy_file};
@@ -1301,13 +1303,17 @@ fn ensure_linux_malloc_arena_tuning() {}
 
 fn run_serve(args: &[String]) -> ExitCode {
     ensure_linux_malloc_arena_tuning();
-    let usage = "usage: dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--rpc-socket <PATH> | --no-rpc-socket] [--rpc-tcp <HOST:PORT> | --no-rpc-tcp] [--no-legacy-wire] [--auto-tune <off|embedded|edge|server|dedicated>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--max-open-dbs <N>] [--idle-timeout <SECS>] [--idle-tx-timeout <SECS>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]";
+    let usage = "usage: dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--rpc-socket <PATH> | --no-rpc-socket] [--rpc-tcp <HOST:PORT> | --no-rpc-tcp] [--no-legacy-wire] [--tls-self-signed | --tls-cert <PATH> --tls-key <PATH>] [--lan-discover] [--auto-tune <off|embedded|edge|server|dedicated>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--max-open-dbs <N>] [--idle-timeout <SECS>] [--idle-tx-timeout <SECS>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]";
     let mut data_dir: Option<PathBuf> = None;
     let mut unix_socket: Option<PathBuf> = None;
     let mut tcp_addr: Option<SocketAddr> = None;
     let mut rpc_unix_override: Option<Option<PathBuf>> = None;
     let mut rpc_tcp_override: Option<Option<SocketAddr>> = None;
     let mut enable_legacy_wire = true;
+    let mut tls_self_signed = false;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut lan_discover = false;
     let mut total_buffer_pool_mib: Option<usize> = None;
     let mut max_connections: Option<usize> = None;
     let mut max_open_dbs: Option<usize> = None;
@@ -1383,6 +1389,30 @@ fn run_serve(args: &[String]) -> ExitCode {
             }
             "--no-legacy-wire" => {
                 enable_legacy_wire = false;
+                i += 1;
+            }
+            "--tls-self-signed" => {
+                tls_self_signed = true;
+                i += 1;
+            }
+            "--tls-cert" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --tls-cert requires a PEM file path");
+                    return ExitCode::FAILURE;
+                };
+                tls_cert = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--tls-key" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --tls-key requires a PEM file path");
+                    return ExitCode::FAILURE;
+                };
+                tls_key = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--lan-discover" => {
+                lan_discover = true;
                 i += 1;
             }
             "--auto-tune" => {
@@ -1520,6 +1550,27 @@ fn run_serve(args: &[String]) -> ExitCode {
         eprintln!("error: cannot specify both --password and --password-file");
         return ExitCode::FAILURE;
     }
+    if tls_self_signed && (tls_cert.is_some() || tls_key.is_some()) {
+        eprintln!("error: cannot combine --tls-self-signed with --tls-cert/--tls-key");
+        return ExitCode::FAILURE;
+    }
+    if tls_cert.is_some() ^ tls_key.is_some() {
+        eprintln!("error: --tls-cert and --tls-key must be specified together");
+        return ExitCode::FAILURE;
+    }
+    let tls_cfg = if tls_self_signed {
+        Some(ServerTlsConfig::SelfSigned {
+            extra_sans: Vec::new(),
+            persist_in_data_dir: true,
+        })
+    } else if let (Some(cert_path), Some(key_path)) = (tls_cert, tls_key) {
+        Some(ServerTlsConfig::PemFiles {
+            cert_path,
+            key_path,
+        })
+    } else {
+        None
+    };
     if let Some(pw_path) = password_file {
         match fs::read_to_string(&pw_path) {
             Ok(raw) => {
@@ -1590,6 +1641,8 @@ fn run_serve(args: &[String]) -> ExitCode {
         cfg.idle_in_tx_timeout = std::time::Duration::from_secs(s);
     }
     cfg.enable_legacy_sql_wire = enable_legacy_wire;
+    cfg.tls = tls_cfg;
+    cfg.lan_discover = lan_discover;
 
     match DinkySqlServer::start(cfg) {
         Ok(srv) => {
@@ -1609,7 +1662,12 @@ fn run_serve(args: &[String]) -> ExitCode {
                 endpoints.push(format!("dnky+unix://{}", rpc_sock.display()));
             }
             if let Some(rpc_addr) = srv.rpc_tcp_addr() {
-                endpoints.push(format!("dnky+tcp://{rpc_addr}"));
+                let rpc_scheme = if srv.tls_cert_sha256().is_some() {
+                    "dnky+tls"
+                } else {
+                    "dnky+tcp"
+                };
+                endpoints.push(format!("{rpc_scheme}://{rpc_addr}"));
             }
             println!(
                 "dinkydb {} server listening on {} (data-dir: {}, buffer-pool: {} MiB, max-connections: {})",
@@ -1619,6 +1677,12 @@ fn run_serve(args: &[String]) -> ExitCode {
                 srv.effective_buffer_pool_mib(),
                 srv.effective_max_connections()
             );
+            if let Some(fp) = srv.tls_cert_sha256() {
+                println!("dinkydb TLS 1.3 enabled (SHA-256 fingerprint: {fp})");
+            }
+            if srv.mdns_local_addr().is_some() {
+                println!("dinkydb LAN mDNS discovery advertising _dinkydb._tcp.local. (224.0.0.251:5353)");
+            }
             if let Some(plan) = srv.autotune_plan() {
                 println!("dinkydb auto-tune: {}", plan.summary_line());
             }

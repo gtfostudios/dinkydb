@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use dinkydb::{decode_row, Database, DinkyConfig, ExecResult, IsolationMode, NamedProfile};
 use dinkydb_server::{
-    DatabaseInfo, DinkyCancelHandle, DinkyClient, FleetServerStatus, ServerError, SqlResponse,
-    DEFAULT_DINKY_RPC_PORT,
+    ClientError, DatabaseInfo, DinkyCancelHandle, DinkyClient, FleetServerStatus, ServerError,
+    SqlResponse, DEFAULT_DINKY_RPC_PORT,
 };
 use dinkydb_sql::{parse_one, Statement, TableConstraint};
 use thiserror::Error;
@@ -39,6 +39,8 @@ pub use sql_util::{complete_token, highlight_sql_line, split_statements, ParsedS
 pub enum ShellError {
     #[error("server/wire error: {0}")]
     Server(#[from] ServerError),
+    #[error("client/wire error: {0}")]
+    Client(#[from] ClientError),
     #[error("database error: {0}")]
     Core(#[from] dinkydb::CoreError),
     #[error("SQL error: {0}")]

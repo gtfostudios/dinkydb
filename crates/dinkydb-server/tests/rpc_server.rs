@@ -9,7 +9,7 @@ use std::thread;
 
 use dinkydb::{encode_u64_key, Database, DinkyConfig, NamedProfile};
 use dinkydb_server::{
-    read_frame, DinkyClient, DinkyServer, Opcode, Response, ServerError, FRAME_HEADER_LEN,
+    read_frame, ClientError, DinkyClient, DinkyServer, Opcode, Response, FRAME_HEADER_LEN,
     FRAME_MAGIC, MAX_FRAME_BYTES,
 };
 
@@ -50,28 +50,28 @@ fn protocol_rejects_oversized_bad_magic_and_corrupt_blake3_frames() {
     header[4..8].copy_from_slice(&((MAX_FRAME_BYTES as u32) + 1).to_le_bytes());
     header[8] = Opcode::Ping as u8;
     let err = read_frame(&mut &header[..]).unwrap_err();
-    assert!(matches!(err, ServerError::FrameTooLarge { .. }));
+    assert!(matches!(err, ClientError::FrameTooLarge { .. }));
 
     // Bad magic rejected.
     let mut bad_magic = header;
     bad_magic[0..4].copy_from_slice(b"NOPE");
     bad_magic[4..8].copy_from_slice(&0u32.to_le_bytes());
     let err = read_frame(&mut &bad_magic[..]).unwrap_err();
-    assert!(matches!(err, ServerError::BadMagic));
+    assert!(matches!(err, ClientError::BadMagic));
 
     // Unknown opcode rejected.
     let mut bad_op = [0u8; FRAME_HEADER_LEN];
     bad_op[0..4].copy_from_slice(FRAME_MAGIC);
     bad_op[8] = 200;
     let err = read_frame(&mut &bad_op[..]).unwrap_err();
-    assert!(matches!(err, ServerError::InvalidOpcode(200)));
+    assert!(matches!(err, ClientError::InvalidOpcode(200)));
 
     // Corrupted BLAKE3 tag rejected.
     let mut buf = Vec::new();
     dinkydb_server::write_frame(&mut buf, Opcode::Put, 0, b"payload-integrity-check").unwrap();
     buf[12] ^= 0x5A; // flip one tag byte
     let err = read_frame(&mut &buf[..]).unwrap_err();
-    assert!(matches!(err, ServerError::ChecksumMismatch));
+    assert!(matches!(err, ClientError::ChecksumMismatch));
 }
 
 #[test]

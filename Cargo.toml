@@ -19,6 +19,7 @@ members = [
     "crates/dinkydb-search",
     "crates/dinkydb-json",
     "crates/dinkydb-sync",
+    "crates/dinkydb-client",
     "crates/dinkydb-server",
     "crates/dinkydb-sim",
     "crates/dinkydb",
@@ -46,6 +47,7 @@ dinkydb-sandbox = { path = "crates/dinkydb-sandbox" }
 dinkydb-sec = { path = "crates/dinkydb-sec", default-features = false, features = ["blake3", "aead", "ct", "fs", "path"] }
 dinkydb-json-tape = { path = "crates/dinkydb-json-tape", default-features = false, features = ["tape", "pointer", "canonical"] }
 dinkydb-codec = { path = "crates/dinkydb-codec", default-features = false, features = ["columnar", "lz4"] }
+dinkydb-client = { path = "crates/dinkydb-client" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 thiserror = "2"

@@ -419,6 +419,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dinkydb-client"
+version = "0.4.3"
+dependencies = [
+ "dinkydb-codec",
+ "dinkydb-core",
+ "dinkydb-sec",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror 2.0.26",
+]
+
+[[package]]
 name = "dinkydb-codec"
 version = "0.9.6"
 dependencies = [
@@ -614,11 +626,16 @@ name = "dinkydb-server"
 version = "0.4.3"
 dependencies = [
  "dinkydb",
+ "dinkydb-client",
  "dinkydb-codec",
  "dinkydb-core",
  "dinkydb-sec",
  "dinkydb-sql",
+ "rcgen",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "socket2 0.5.10",
  "thiserror 2.0.26",
 ]
 
@@ -1339,6 +1356,7 @@ checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

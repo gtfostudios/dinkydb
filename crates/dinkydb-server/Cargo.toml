@@ -3,7 +3,7 @@ name = "dinkydb-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Multi-database SQL wire server, Unix-socket binary RPC server/client, and optional offline legacy database importers for dinkydb"
+description = "Multi-database SQL wire server, DNKY v2 binary RPC server with optional TLS 1.3 / Argon2id multi-user RBAC / mDNS discovery, and optional offline legacy database importers for dinkydb"
 
 [features]
 default = []
@@ -12,9 +12,14 @@ legacy-wire-import = []
 
 [dependencies]
 dinkydb = { path = "../dinkydb" }
+dinkydb-client = { workspace = true }
 dinkydb-core = { path = "../dinkydb-core" }
 dinkydb-sql = { path = "../dinkydb-sql" }
-dinkydb-sec = { workspace = true }
+dinkydb-sec = { path = "../dinkydb-sec", default-features = false, features = ["blake3", "aead", "ct", "fs", "path", "hash", "argon2"] }
 dinkydb-codec = { workspace = true }
+rcgen = "0.13"
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+socket2 = { version = "0.5", features = ["all"] }
 thiserror = { workspace = true }

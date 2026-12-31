@@ -30,26 +30,30 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dinkydb::{
-    compute_autotune_plan, decode_u64_key, format_decimal, format_unix_utc, parse_decimal_str,
-    parse_timestamp_value_secs, probe_current_rss_bytes, rescale_decimal, scan_workload_snapshot,
-    AutoTuneConfig, AutoTuneMode, AutoTuneOverrides, AutoTunePlan, Database, DinkyConfig,
-    ExecError, ExecResult, FrameBudget, HostResources, IoEngineMode, IsolationMode, NamedProfile,
-    QueryEngine, Value,
+    compute_autotune_plan, decode_row, decode_u64_key, format_decimal, format_unix_utc,
+    parse_decimal_str, parse_timestamp_value_secs, probe_current_rss_bytes, rescale_decimal,
+    scan_workload_snapshot, AutoTuneConfig, AutoTuneMode, AutoTuneOverrides, AutoTunePlan,
+    Database, DinkyConfig, ExecError, ExecResult, FrameBudget, HostResources, IoEngineMode,
+    IsolationMode, NamedProfile, QueryEngine, Value,
 };
+use dinkydb_client::{classify_sql, AuthSessionInfo, ClientError, SqlSafetyClass, UserRole};
 use dinkydb_sec::{
     ct_eq, ct_eq_str, ensure_confined_path, fill_entropy_bytes, validate_relative_path,
 };
 use dinkydb_sql::{
-    BinaryOp, DataType, Expr, FunctionArg, InsertSource, Literal, OrderByExpr, ParamRef, Query,
-    SchemaCatalog, SelectItem, SelectStmt, SetExpr, SortOrder, Statement, TableFactor, TableSchema,
-    UnaryOp,
+    BinaryOp, DataType, Expr, FunctionArg, IndexMethod, InsertSource, Literal, OrderByExpr,
+    ParamRef, Query, SchemaCatalog, SelectItem, SelectStmt, SetExpr, SortOrder, Statement,
+    TableConstraint, TableFactor, TableSchema, UnaryOp,
 };
 
+use crate::auth::{AuthStore, SessionPrincipal, AUTH_DB_NAME};
 use crate::client::DEFAULT_DINKY_RPC_PORT;
+use crate::mdns::{MdnsAdvertisement, MdnsResponder};
 use crate::protocol::{
     write_frame_adaptive, ColumnarMorsel, DatabaseInfo, FleetServerStatus, Request, Response,
     ServerStats, SessionInfo, SqlResponse, FRAME_FLAG_LZ4,
 };
+use crate::tls::{load_or_generate_tls, LoadedTlsIdentity, ServerTlsConfig};
 use crate::ServerError;
 
 /// Default loopback TCP port for `dinky serve` (`127.0.0.1:3465`).
@@ -214,6 +218,12 @@ pub struct SqlServerConfig {
     pub idle_connection_timeout: Duration,
     /// Roll back abandoned idle-in-transaction sessions after this duration (`Duration::ZERO` disables).
     pub idle_in_tx_timeout: Duration,
+    /// Optional TLS 1.3 server configuration applied to `rpc_tcp_addr`.
+    pub tls: Option<ServerTlsConfig>,
+    /// Opt-in RFC 6762 mDNS responder advertising `_dinkydb._tcp.local.` on `224.0.0.251:5353`.
+    pub lan_discover: bool,
+    /// Optional UDP bind override for mDNS responder (intended for deterministic loopback tests).
+    pub mdns_bind_override: Option<SocketAddr>,
 }
 
 impl SqlServerConfig {
@@ -242,6 +252,9 @@ impl SqlServerConfig {
             work_mem_bytes: DEFAULT_WORK_MEM_BYTES,
             idle_connection_timeout: DEFAULT_IDLE_CONNECTION_TIMEOUT,
             idle_in_tx_timeout: DEFAULT_IDLE_IN_TX_TIMEOUT,
+            tls: None,
+            lan_discover: false,
+            mdns_bind_override: None,
         }
     }
 
@@ -270,6 +283,9 @@ impl SqlServerConfig {
             work_mem_bytes: DEFAULT_WORK_MEM_BYTES,
             idle_connection_timeout: DEFAULT_IDLE_CONNECTION_TIMEOUT,
             idle_in_tx_timeout: DEFAULT_IDLE_IN_TX_TIMEOUT,
+            tls: None,
+            lan_discover: false,
+            mdns_bind_override: None,
         }
     }
 }
@@ -355,7 +371,7 @@ struct ActiveSessionEntry {
     protocol: &'static str,
     started_at: Instant,
     killed: AtomicBool,
-    meta: Mutex<(String, &'static str, String)>, // (database, state, current_query)
+    meta: Mutex<(String, String, &'static str, String)>, // (username, database, state, current_query)
 }
 
 impl ActiveSessionEntry {
@@ -365,35 +381,33 @@ impl ActiveSessionEntry {
             protocol,
             started_at: Instant::now(),
             killed: AtomicBool::new(false),
-            meta: Mutex::new((String::new(), "idle", String::new())),
+            meta: Mutex::new((String::new(), String::new(), "idle", String::new())),
         }
     }
 
-    fn set_status(&self, db: &str, state: &'static str, query: &str) {
+    fn set_status(&self, user: &str, db: &str, state: &'static str, query: &str) {
         if let Ok(mut g) = self.meta.lock() {
             g.0.clear();
-            g.0.push_str(db);
-            g.1 = state;
-            g.2.clear();
+            g.0.push_str(user);
+            g.1.clear();
+            g.1.push_str(db);
+            g.2 = state;
+            g.3.clear();
             let trimmed = query.trim();
             if trimmed.len() <= 200 {
-                g.2.push_str(trimmed);
+                g.3.push_str(trimmed);
             } else {
                 let mut end = 200;
                 while !trimmed.is_char_boundary(end) {
                     end -= 1;
                 }
-                g.2.push_str(&trimmed[..end]);
+                g.3.push_str(&trimmed[..end]);
             }
         }
     }
 
     fn snapshot(&self) -> SessionInfo {
-        let (database, state, current_query) = self
-            .meta
-            .lock()
-            .map(|g| (g.0.clone(), g.1.to_string(), g.2.clone()))
-            .unwrap_or_else(|_| (String::new(), "unknown".to_string(), String::new()));
+        let (_, database, state, current_query) = self.snapshot_with_user();
         SessionInfo {
             conn_id: self.conn_id,
             protocol: self.protocol.to_string(),
@@ -402,6 +416,20 @@ impl ActiveSessionEntry {
             elapsed_ms: self.started_at.elapsed().as_millis() as u64,
             current_query,
         }
+    }
+
+    fn snapshot_with_user(&self) -> (String, String, String, String) {
+        self.meta
+            .lock()
+            .map(|g| (g.0.clone(), g.1.clone(), g.2.to_string(), g.3.clone()))
+            .unwrap_or_else(|_| {
+                (
+                    String::new(),
+                    String::new(),
+                    "unknown".to_string(),
+                    String::new(),
+                )
+            })
     }
 }
 
@@ -437,6 +465,8 @@ struct ServerShared {
     total_buffer_pool_mib: usize,
     frame_budget: Arc<FrameBudget>,
     password: Option<String>,
+    auth_store: AuthStore,
+    tls_identity: Option<LoadedTlsIdentity>,
     databases: RwLock<HashMap<String, Arc<SharedDbEntry>>>,
     active_sessions: RwLock<HashMap<u32, Arc<ActiveSessionEntry>>>,
     next_conn_id: CachePadded<AtomicU32>,
@@ -508,8 +538,82 @@ impl ServerShared {
         (self.started_at.elapsed().as_millis() as u64).max(1)
     }
 
+    /// Returns `true` when either a static `--password` or multi-user `_dinky_users` accounts exist.
+    #[inline]
+    fn auth_is_required(&self) -> bool {
+        self.password.is_some() || self.auth_store.has_users()
+    }
+
+    /// Authenticates structured `(username, password)` credentials against `_dinky_users`
+    /// (Argon2id) and/or bootstrap `--password`.
+    fn authenticate_credentials(&self, username: &str, password: &str) -> Option<AuthSessionInfo> {
+        if !self.auth_is_required() {
+            let clean = username.trim();
+            return Some(AuthSessionInfo {
+                username: if clean.is_empty() {
+                    "root".to_string()
+                } else {
+                    clean.to_string()
+                },
+                role: UserRole::Admin,
+                databases: vec!["*".to_string()],
+            });
+        }
+
+        if let Some(info) = self.auth_store.verify_user(username, password) {
+            return Some(info);
+        }
+
+        if let Some(ref static_pw) = self.password {
+            if ct_eq_str(password, static_pw) {
+                let u = username.trim();
+                let is_bootstrap_admin = !self.auth_store.has_users()
+                    || u.is_empty()
+                    || u.eq_ignore_ascii_case("admin")
+                    || u.eq_ignore_ascii_case("root");
+                if is_bootstrap_admin {
+                    return Some(AuthSessionInfo {
+                        username: if u.is_empty() {
+                            "admin".to_string()
+                        } else {
+                            u.to_ascii_lowercase()
+                        },
+                        role: UserRole::Admin,
+                        databases: vec!["*".to_string()],
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Authenticates a legacy `SelectDb` `auth_token` (raw static password OR `user:password`).
+    fn authenticate_select_db_token(&self, auth_token: Option<&str>) -> Option<AuthSessionInfo> {
+        if !self.auth_is_required() {
+            return Some(AuthSessionInfo {
+                username: "root".to_string(),
+                role: UserRole::Admin,
+                databases: vec!["*".to_string()],
+            });
+        }
+        let tok = auth_token.unwrap_or("");
+        if let Some(ref static_pw) = self.password {
+            if ct_eq_str(tok, static_pw) {
+                return Some(AuthSessionInfo {
+                    username: "admin".to_string(),
+                    role: UserRole::Admin,
+                    databases: vec!["*".to_string()],
+                });
+            }
+        }
+        if let Some((user, pass)) = tok.split_once(':') {
+            return self.authenticate_credentials(user, pass);
+        }
+        None
+    }
+
     /// Strictly validates a database name: `[a-zA-Z0-9_]+` (`1..=64` chars) plus `gtfo-sec` path
-    /// confinement validation (blocks traversal, NULs, dots, slashes, and reserved device names).
+    /// confinement validation (blocks traversal, NULs, dots, slashes, and reserved internal DBs).
     fn validate_db_name(&self, raw: &str) -> Result<String, WireError> {
         let name = strip_sql_ident_quotes(raw.trim());
         if name.is_empty()
@@ -523,6 +627,13 @@ impl ServerShared {
             ));
         }
         let lower = name.to_ascii_lowercase();
+        if lower == AUTH_DB_NAME || lower.starts_with(INTERNAL_TABLE_PREFIX) {
+            return Err(WireError::new(
+                1102,
+                "42000",
+                format!("Reserved database name '{raw}'"),
+            ));
+        }
         let file_name = format!("{lower}.dinky");
         validate_relative_path(&file_name).map_err(|_| {
             WireError::new(1102, "42000", format!("Incorrect database name '{raw}'"))
@@ -785,6 +896,7 @@ pub struct DinkySqlServer {
     shutdown_flag: Arc<AtomicBool>,
     accept_handles: Vec<JoinHandle<()>>,
     checkpoint_handle: Option<JoinHandle<()>>,
+    mdns_responder: Option<MdnsResponder>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     stopped: bool,
 }
@@ -903,12 +1015,20 @@ impl DinkySqlServer {
         let frame_budget = FrameBudget::with_limits(raw_pages, swizzled_cap);
         db_config.buffer_pool_mib = db_config.buffer_pool_mib.min(per_db_cap_mib).max(1);
 
+        let auth_store = AuthStore::open(&data_dir)?;
+        let tls_identity = match config.tls {
+            Some(ref tls_cfg) => Some(load_or_generate_tls(tls_cfg, &data_dir)?),
+            None => None,
+        };
+
         let shared = Arc::new(ServerShared {
             data_dir: data_dir.clone(),
             db_config,
             total_buffer_pool_mib: total_mib,
             frame_budget,
             password: config.password,
+            auth_store,
+            tls_identity,
             databases: RwLock::new(HashMap::new()),
             active_sessions: RwLock::new(HashMap::new()),
             next_conn_id: CachePadded(AtomicU32::new(1)),
@@ -1065,6 +1185,28 @@ impl DinkySqlServer {
             background_checkpoint_loop(ck_shared, ck_shutdown);
         }));
 
+        // 5. Spawn opt-in RFC 6762 mDNS LAN discovery responder when `--lan-discover` is enabled.
+        let mdns_responder = if config.lan_discover {
+            if let Some(rpc_addr) = rpc_tcp_addr {
+                let ad = MdnsAdvertisement::for_server(
+                    rpc_addr,
+                    env!("CARGO_PKG_VERSION"),
+                    shared.tls_identity.is_some(),
+                    shared.auth_is_required(),
+                    shared.tls_identity.as_ref().map(|t| t.cert_sha256.as_str()),
+                );
+                Some(MdnsResponder::start(
+                    ad,
+                    config.mdns_bind_override,
+                    Arc::clone(&shutdown_flag),
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             data_dir,
             socket_path,
@@ -1075,9 +1217,25 @@ impl DinkySqlServer {
             shutdown_flag,
             accept_handles,
             checkpoint_handle,
+            mdns_responder,
             workers,
             stopped: false,
         })
+    }
+
+    /// Returns the SHA-256 hex fingerprint of the server's leaf TLS 1.3 certificate, if TLS is enabled.
+    #[inline]
+    pub fn tls_cert_sha256(&self) -> Option<&str> {
+        self.shared
+            .tls_identity
+            .as_ref()
+            .map(|id| id.cert_sha256.as_str())
+    }
+
+    /// Returns the bound UDP address of the opt-in mDNS discovery responder, if enabled.
+    #[inline]
+    pub fn mdns_local_addr(&self) -> Option<SocketAddr> {
+        self.mdns_responder.as_ref().map(MdnsResponder::local_addr)
     }
 
     /// Returns the bound Unix socket path, if configured.
@@ -1159,6 +1317,9 @@ impl DinkySqlServer {
 
         for handle in self.accept_handles.drain(..) {
             let _ = handle.join();
+        }
+        if let Some(mut mdns) = self.mdns_responder.take() {
+            mdns.join();
         }
         if let Some(ck) = self.checkpoint_handle.take() {
             let _ = ck.join();
@@ -1435,6 +1596,7 @@ struct PreparedStmt {
 struct Session {
     conn_id: u32,
     username: String,
+    principal: SessionPrincipal,
     active_db: Option<String>,
     db_entry: Option<Arc<SharedDbEntry>>,
     engine: Option<QueryEngine>,
@@ -1452,6 +1614,7 @@ impl Session {
         Self {
             conn_id,
             username: "root".to_string(),
+            principal: SessionPrincipal::admin("root", true),
             active_db: None,
             db_entry: None,
             engine: None,
@@ -1481,6 +1644,16 @@ impl Session {
 
     fn switch_database(&mut self, shared: &ServerShared, raw_name: &str) -> Result<(), WireError> {
         let name = shared.validate_db_name(raw_name)?;
+        if !self.principal.can_access_db(&name) {
+            return Err(WireError::new(
+                1044,
+                "42000",
+                format!(
+                    "Access denied for user '{}' to database '{name}'",
+                    self.principal.username
+                ),
+            ));
+        }
         // Roll back any open transaction on the previous DB before detaching it so locks/snapshots
         // are released cleanly, and discard previous-DB prepared statements so stale `stmt_id`s
         // cannot leak or execute against the wrong database.
@@ -1507,6 +1680,16 @@ impl Session {
     /// automatically through `Database`'s shared `Arc<SharedCatalog>` with zero disk rescan.
     fn ensure_engine(&mut self, shared: &ServerShared) -> Result<&QueryEngine, WireError> {
         if self.db_entry.is_none() {
+            if !self.principal.can_access_db(DEFAULT_DB_NAME) {
+                return Err(WireError::new(
+                    1044,
+                    "42000",
+                    format!(
+                        "Access denied for user '{}' to database '{DEFAULT_DB_NAME}'",
+                        self.principal.username
+                    ),
+                ));
+            }
             let entry = shared.open_or_create_db(DEFAULT_DB_NAME)?;
             self.active_db = Some(DEFAULT_DB_NAME.to_string());
             let eng = entry.db.query_engine();
@@ -1544,7 +1727,7 @@ fn serve_connection<R: Read, W: Write>(
     let mut writer = BufWriter::new(write_half);
 
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
-    let _track = SessionTrackGuard::register(&shared, conn_id, "sql-v10");
+    let track = SessionTrackGuard::register(&shared, conn_id, "sql-v10");
     let mut session = Session::new(conn_id);
 
     // 1. Generate 20-byte non-zero random scramble and send `HandshakeV10` (seq = 0).
@@ -1573,8 +1756,22 @@ fn serve_connection<R: Read, W: Write>(
         session.username = hs.username;
     }
 
-    if let Some(ref expected_pw) = shared.password {
-        if !verify_native_password(&hs.auth_response, expected_pw, &scramble) {
+    if shared.auth_is_required() {
+        let mut authed: Option<SessionPrincipal> = None;
+        if let Some(ref expected_pw) = shared.password {
+            if verify_native_password(&hs.auth_response, expected_pw, &scramble) {
+                authed = Some(SessionPrincipal::admin(session.username.clone(), true));
+            }
+        }
+        if authed.is_none() {
+            if let Ok(raw_pw) = std::str::from_utf8(&hs.auth_response) {
+                let raw_pw = raw_pw.trim_end_matches('\0');
+                if let Some(info) = shared.authenticate_credentials(&session.username, raw_pw) {
+                    authed = Some(SessionPrincipal::from_auth_info(info));
+                }
+            }
+        }
+        let Some(principal) = authed else {
             let err = WireError::new(
                 1045,
                 "28000",
@@ -1582,8 +1779,14 @@ fn serve_connection<R: Read, W: Write>(
             );
             let _ = send_err_packet(&mut writer, next_seq, &err);
             return;
-        }
+        };
+        session.principal = principal;
+    } else {
+        session.principal = SessionPrincipal::admin(session.username.clone(), true);
     }
+    track
+        .entry
+        .set_status(&session.principal.username, "", "idle", "");
 
     if let Some(ref initial_db) = hs.database {
         if !initial_db.is_empty() {
@@ -1599,7 +1802,7 @@ fn serve_connection<R: Read, W: Write>(
     }
 
     // 3. Main wire command dispatch loop.
-    while !shutdown.load(Ordering::Acquire) {
+    while !shutdown.load(Ordering::Acquire) && !track.entry.killed.load(Ordering::Acquire) {
         let (pkt_seq, payload) =
             match read_packet_blocking(&mut reader, &shutdown, MAX_PACKET_PAYLOAD) {
                 Ok(Some(pkt)) => pkt,
@@ -1773,7 +1976,15 @@ fn rpc_unix_accept_loop(
                         let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
                         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
                         if let Ok(writer_stream) = stream.try_clone() {
-                            serve_rpc_connection(stream, writer_stream, sh, sd, false);
+                            serve_rpc_connection(
+                                RpcTransport::Plain {
+                                    reader: BufReader::with_capacity(32 * 1024, stream),
+                                    writer: BufWriter::with_capacity(32 * 1024, writer_stream),
+                                },
+                                sh,
+                                sd,
+                                false,
+                            );
                         }
                     })
                 {
@@ -1827,8 +2038,55 @@ fn rpc_tcp_accept_loop(
                         let _ = stream.set_nodelay(true);
                         let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
                         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-                        if let Ok(writer_stream) = stream.try_clone() {
-                            serve_rpc_connection(stream, writer_stream, sh, sd, true);
+                        if let Some(ref tls_id) = sh.tls_identity {
+                            let Ok(mut conn) =
+                                rustls::ServerConnection::new(Arc::clone(&tls_id.server_config))
+                            else {
+                                return;
+                            };
+                            // Complete TLS 1.3 handshake inside worker thread with bounded timeout
+                            // so slow or non-TLS peers cannot stall the accept loop.
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while conn.is_handshaking() && !sd.load(Ordering::Acquire) {
+                                match conn.complete_io(&mut stream) {
+                                    Ok(_) => {}
+                                    Err(ref e)
+                                        if matches!(
+                                            e.kind(),
+                                            io::ErrorKind::WouldBlock
+                                                | io::ErrorKind::TimedOut
+                                                | io::ErrorKind::Interrupted
+                                        ) =>
+                                    {
+                                        if Instant::now() >= deadline {
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
+                            if conn.is_handshaking() {
+                                return;
+                            }
+                            let tls_stream = rustls::StreamOwned::new(conn, stream);
+                            serve_rpc_connection(
+                                RpcTransport::<std::net::TcpStream, std::net::TcpStream>::Tls(
+                                    Box::new(tls_stream),
+                                ),
+                                sh,
+                                sd,
+                                true,
+                            );
+                        } else if let Ok(writer_stream) = stream.try_clone() {
+                            serve_rpc_connection(
+                                RpcTransport::Plain {
+                                    reader: BufReader::with_capacity(32 * 1024, stream),
+                                    writer: BufWriter::with_capacity(32 * 1024, writer_stream),
+                                },
+                                sh,
+                                sd,
+                                true,
+                            );
                         }
                     })
                 {
@@ -1844,41 +2102,67 @@ fn rpc_tcp_accept_loop(
     }
 }
 
+enum RpcTransport<R: Read, W: Write> {
+    Plain {
+        reader: BufReader<R>,
+        writer: BufWriter<W>,
+    },
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>>),
+}
+
+impl<R: Read, W: Write> RpcTransport<R, W> {
+    fn read_frame_into(&mut self, buf: &mut Vec<u8>) -> Result<(crate::Opcode, u8), ClientError> {
+        match self {
+            Self::Plain { reader, .. } => crate::protocol::read_frame_into(reader, buf),
+            Self::Tls(tls) => crate::protocol::read_frame_into(tls, buf),
+        }
+    }
+
+    fn send_response(&mut self, response: &Response, allow_lz4: bool) -> Result<(), ServerError> {
+        match self {
+            Self::Plain { writer, .. } => send_rpc_response(writer, response, allow_lz4),
+            Self::Tls(tls) => send_rpc_response(tls, response, allow_lz4),
+        }
+    }
+}
+
 fn send_rpc_response<W: Write>(
     writer: &mut W,
     response: &Response,
     allow_lz4: bool,
 ) -> Result<(), ServerError> {
     let (op, payload) = response.encode()?;
-    write_frame_adaptive(writer, op, &payload, allow_lz4)
+    write_frame_adaptive(writer, op, &payload, allow_lz4)?;
+    Ok(())
 }
 
 fn serve_rpc_connection<R: Read, W: Write>(
-    read_half: R,
-    write_half: W,
+    mut transport: RpcTransport<R, W>,
     shared: Arc<ServerShared>,
     shutdown: Arc<AtomicBool>,
     default_lz4: bool,
 ) {
-    let mut reader = BufReader::with_capacity(32 * 1024, read_half);
-    let mut writer = BufWriter::with_capacity(32 * 1024, write_half);
     let mut rx_buf = Vec::with_capacity(4096);
 
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let track = SessionTrackGuard::register(&shared, conn_id, "dnky-v2");
     let mut session = Session::new(conn_id);
     session.client_caps = SERVER_CAPABILITIES;
-    let mut authenticated = shared.password.is_none();
+    session.principal = if shared.auth_is_required() {
+        SessionPrincipal::unauthenticated()
+    } else {
+        SessionPrincipal::admin("root", true)
+    };
     let mut last_activity = Instant::now();
     let mut tx_last_activity: Option<Instant> = None;
 
     while !shutdown.load(Ordering::Acquire) && !track.entry.killed.load(Ordering::Acquire) {
-        let (op, flags) = match crate::protocol::read_frame_into(&mut reader, &mut rx_buf) {
+        let (op, flags) = match transport.read_frame_into(&mut rx_buf) {
             Ok(frame) => {
                 last_activity = Instant::now();
                 frame
             }
-            Err(ServerError::Io(ref err))
+            Err(ClientError::Io(ref err))
                 if matches!(
                     err.kind(),
                     io::ErrorKind::WouldBlock
@@ -1906,12 +2190,12 @@ fn serve_rpc_connection<R: Read, W: Write>(
                 }
                 continue;
             }
-            Err(ServerError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(err @ ServerError::BadMagic)
-            | Err(err @ ServerError::FrameTooLarge { .. })
-            | Err(err @ ServerError::InvalidOpcode(_))
-            | Err(err @ ServerError::ChecksumMismatch) => {
-                let _ = send_rpc_response(&mut writer, &Response::Err(err.to_string()), false);
+            Err(ClientError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(err @ ClientError::BadMagic)
+            | Err(err @ ClientError::FrameTooLarge { .. })
+            | Err(err @ ClientError::InvalidOpcode(_))
+            | Err(err @ ClientError::ChecksumMismatch) => {
+                let _ = transport.send_response(&Response::Err(err.to_string()), false);
                 break;
             }
             Err(_) => break,
@@ -1929,11 +2213,15 @@ fn serve_rpc_connection<R: Read, W: Write>(
                     Request::ExecMorsel { .. } => "<morsel>",
                     _ => "",
                 };
-                track.entry.set_status(db_label, "active", query_hint);
-                let out = dispatch_rpc_request(&mut session, &shared, &mut authenticated, req);
+                track
+                    .entry
+                    .set_status(&session.principal.username, db_label, "active", query_hint);
+                let out = dispatch_rpc_request(&mut session, &shared, req);
                 let next_db = session.active_db.as_deref().unwrap_or("");
                 let next_state = if session.in_tx { "in_tx" } else { "idle" };
-                track.entry.set_status(next_db, next_state, "");
+                track
+                    .entry
+                    .set_status(&session.principal.username, next_db, next_state, "");
                 out
             }
             Err(err) => Response::Err(err.to_string()),
@@ -1944,7 +2232,7 @@ fn serve_rpc_connection<R: Read, W: Write>(
             tx_last_activity = None;
         }
         let allow_lz4 = default_lz4 || (flags & FRAME_FLAG_LZ4) != 0;
-        if send_rpc_response(&mut writer, &resp, allow_lz4).is_err() {
+        if transport.send_response(&resp, allow_lz4).is_err() {
             break;
         }
     }
@@ -1956,27 +2244,42 @@ fn serve_rpc_connection<R: Read, W: Write>(
     }
 }
 
-fn dispatch_rpc_request(
-    session: &mut Session,
-    shared: &ServerShared,
-    authenticated: &mut bool,
-    req: Request,
-) -> Response {
+fn dispatch_rpc_request(session: &mut Session, shared: &ServerShared, req: Request) -> Response {
     match req {
         Request::Ping => Response::Pong,
+        Request::Authenticate {
+            username,
+            password,
+            db_name,
+        } => {
+            let Some(info) = shared.authenticate_credentials(&username, &password) else {
+                session.principal = SessionPrincipal::unauthenticated();
+                return Response::Err("[SQLSTATE:28000] Access denied: invalid credentials".into());
+            };
+            session.username = info.username.clone();
+            session.principal = SessionPrincipal::from_auth_info(info.clone());
+            if let Some(db) = db_name {
+                if !db.trim().is_empty() {
+                    if let Err(e) = session.switch_database(shared, &db) {
+                        return Response::Err(format_rpc_wire_error(e));
+                    }
+                }
+            }
+            Response::AuthOk(info)
+        }
         Request::SelectDb {
             db_name,
             auth_token,
         } => {
-            if let Some(ref expected_pw) = shared.password {
-                let supplied = auth_token.as_deref().unwrap_or("");
-                if !ct_eq_str(supplied, expected_pw) {
-                    *authenticated = false;
-                    return Response::Err("Access denied: invalid authentication token".into());
-                }
-                *authenticated = true;
-            } else {
-                *authenticated = true;
+            if !session.principal.authenticated || auth_token.is_some() {
+                let Some(info) = shared.authenticate_select_db_token(auth_token.as_deref()) else {
+                    session.principal = SessionPrincipal::unauthenticated();
+                    return Response::Err(
+                        "[SQLSTATE:28000] Access denied: invalid authentication token".into(),
+                    );
+                };
+                session.username = info.username.clone();
+                session.principal = SessionPrincipal::from_auth_info(info);
             }
             if db_name.trim().is_empty() {
                 return Response::Ok;
@@ -1987,8 +2290,11 @@ fn dispatch_rpc_request(
             }
         }
         other => {
-            if !*authenticated {
-                return Response::Err("Access denied: SelectDb authentication required".into());
+            if !session.principal.authenticated {
+                return Response::Err(
+                    "[SQLSTATE:28000] Access denied: Authenticate or SelectDb authentication required"
+                        .into(),
+                );
             }
             match dispatch_authenticated_rpc(session, shared, other) {
                 Ok(r) => r,
@@ -2130,6 +2436,9 @@ fn dispatch_authenticated_rpc(
             Ok(Response::Tables(tables))
         }
         Request::CreateTable { name } => {
+            if !session.principal.can_write() {
+                return Err("[SQLSTATE:42000] Access denied: readonly role cannot create tables".into());
+            }
             let _ = session.ensure_engine(shared).map_err(|e| e.message)?;
             let db = &session.db_entry.as_ref().unwrap().db;
             db.create_table(&name)
@@ -2144,6 +2453,9 @@ fn dispatch_authenticated_rpc(
                 .map_err(|e| e.to_string())
         }
         Request::Put { table, key, value } => {
+            if !session.principal.can_write() {
+                return Err("[SQLSTATE:42000] Access denied: readonly role cannot write".into());
+            }
             let _ = session.ensure_engine(shared).map_err(|e| e.message)?;
             let entry = session.db_entry.as_ref().unwrap();
             let res = entry
@@ -2157,6 +2469,9 @@ fn dispatch_authenticated_rpc(
             res
         }
         Request::Delete { table, key } => {
+            if !session.principal.can_write() {
+                return Err("[SQLSTATE:42000] Access denied: readonly role cannot delete".into());
+            }
             let _ = session.ensure_engine(shared).map_err(|e| e.message)?;
             let entry = session.db_entry.as_ref().unwrap();
             let res = entry
@@ -2177,6 +2492,9 @@ fn dispatch_authenticated_rpc(
                 .map_err(|e| e.to_string())
         }
         Request::Checkpoint => {
+            if !session.principal.is_admin() {
+                return Err("[SQLSTATE:42000] Access denied: admin role required for Checkpoint".into());
+            }
             let mut total_pages = 0usize;
             if let Some(ref entry) = session.db_entry {
                 total_pages = entry.db.checkpoint().map_err(|e| e.to_string())?;
@@ -2222,7 +2540,11 @@ fn dispatch_authenticated_rpc(
             }))
         }
         Request::ListDatabases => {
-            let names = shared.list_databases();
+            let names: Vec<String> = shared
+                .list_databases()
+                .into_iter()
+                .filter(|name| session.principal.can_access_db(name))
+                .collect();
             let open_map = shared.databases.read().unwrap();
             let mut out = Vec::with_capacity(names.len());
             for name in names {
@@ -2278,12 +2600,21 @@ fn dispatch_authenticated_rpc(
                 total_queries: shared.total_queries.load(Ordering::Relaxed),
                 checkpoints_run: shared.checkpoints_run.load(Ordering::Relaxed),
                 open_databases,
+                tls_enabled: shared.tls_identity.is_some(),
+                tls_cert_sha256: shared
+                    .tls_identity
+                    .as_ref()
+                    .map(|id| id.cert_sha256.clone()),
+                auth_enabled: shared.auth_is_required(),
             }))
         }
         Request::CreateDb {
             name,
             if_not_exists,
         } => {
+            if !session.principal.is_admin() {
+                return Err("[SQLSTATE:42000] Access denied: admin role required for CreateDb".into());
+            }
             let lower = shared
                 .validate_db_name(&name)
                 .map_err(format_rpc_wire_error)?;
@@ -2302,6 +2633,9 @@ fn dispatch_authenticated_rpc(
             Ok(Response::Ok)
         }
         Request::DropDb { name, if_exists } => {
+            if !session.principal.is_admin() {
+                return Err("[SQLSTATE:42000] Access denied: admin role required for DropDb".into());
+            }
             let lower = shared
                 .validate_db_name(&name)
                 .map_err(format_rpc_wire_error)?;
@@ -2318,6 +2652,9 @@ fn dispatch_authenticated_rpc(
             Ok(Response::Ok)
         }
         Request::CloneDb { src, dst } => {
+            if !session.principal.is_admin() {
+                return Err("[SQLSTATE:42000] Access denied: admin role required for CloneDb".into());
+            }
             let src_lower = shared
                 .validate_db_name(&src)
                 .map_err(format_rpc_wire_error)?;
@@ -2330,6 +2667,9 @@ fn dispatch_authenticated_rpc(
             Ok(Response::Cloned { tables, entries })
         }
         Request::ListSessions => {
+            if !session.principal.is_admin() {
+                return Err("[SQLSTATE:42000] Access denied: admin role required for ListSessions".into());
+            }
             let mut list: Vec<SessionInfo> = shared
                 .active_sessions
                 .read()
@@ -2339,6 +2679,9 @@ fn dispatch_authenticated_rpc(
             Ok(Response::Sessions(list))
         }
         Request::KillSession { conn_id } => {
+            if !session.principal.is_admin() {
+                return Err("[SQLSTATE:42000] Access denied: admin role required for KillSession".into());
+            }
             if conn_id == session.conn_id {
                 return Err("cannot kill own admin session".to_string());
             }
@@ -2354,7 +2697,78 @@ fn dispatch_authenticated_rpc(
                 .unwrap_or(false);
             Ok(Response::Killed(killed))
         }
-        Request::Ping | Request::SelectDb { .. } => unreachable!("handled in outer match"),
+        Request::ListUsers => {
+            if !session.principal.is_admin() {
+                return Err("[SQLSTATE:42000] Access denied: admin role required for ListUsers".into());
+            }
+            Ok(Response::Users(shared.auth_store.list_users()))
+        }
+        Request::CreateUser {
+            username,
+            password,
+            role,
+            databases,
+        } => {
+            if !session.principal.is_admin() {
+                return Err("[SQLSTATE:42000] Access denied: admin role required for CreateUser".into());
+            }
+            shared
+                .auth_store
+                .create_user(&username, &password, role, databases, false)
+                .map(|()| Response::Ok)
+                .map_err(|e| format!("[SQLSTATE:42000] {e}"))
+        }
+        Request::DropUser {
+            username,
+            if_exists,
+        } => {
+            if !session.principal.is_admin() {
+                return Err("[SQLSTATE:42000] Access denied: admin role required for DropUser".into());
+            }
+            shared
+                .auth_store
+                .drop_user(&username, if_exists)
+                .map(|()| Response::Ok)
+                .map_err(|e| format!("[SQLSTATE:42000] {e}"))
+        }
+        Request::SetPassword {
+            username,
+            new_password,
+        } => {
+            let target = username.unwrap_or_else(|| session.principal.username.clone());
+            let is_self = target.eq_ignore_ascii_case(&session.principal.username);
+            if !is_self && !session.principal.is_admin() {
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required to change another user's password"
+                        .into(),
+                );
+            }
+            shared
+                .auth_store
+                .set_password(&target, &new_password)
+                .map(|()| Response::Ok)
+                .map_err(|e| format!("[SQLSTATE:42000] {e}"))
+        }
+        Request::UpdateUserGrants {
+            username,
+            role,
+            databases,
+        } => {
+            if !session.principal.is_admin() {
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for UpdateUserGrants"
+                        .into(),
+                );
+            }
+            shared
+                .auth_store
+                .update_grants(&username, role, databases)
+                .map(|()| Response::Ok)
+                .map_err(|e| format!("[SQLSTATE:42000] {e}"))
+        }
+        Request::Ping | Request::SelectDb { .. } | Request::Authenticate { .. } => {
+            unreachable!("handled in outer match")
+        }
     }
 }
 
@@ -2534,8 +2948,18 @@ fn execute_single_statement(
     }
 
     // 2. Normalize session transaction aliases (`START TRANSACTION`, `BEGIN WORK`) and
-    //    execute against the active `QueryEngine`.
+    //    enforce readonly RBAC before executing against the active `QueryEngine`.
     let exec_sql = normalize_wire_sql(trimmed);
+    if !session.principal.can_write() && classify_sql(&exec_sql) != SqlSafetyClass::ReadOnly {
+        return Err(WireError::new(
+            1142,
+            "42000",
+            format!(
+                "Access denied: user '{}' has readonly role",
+                session.principal.username
+            ),
+        ));
+    }
     let upper_head = first_two_words_upper(&exec_sql);
     let is_ddl = matches!(
         upper_head.as_str(),
@@ -2676,8 +3100,11 @@ fn try_exec_admin_compat(
         .map(|s| s.to_ascii_uppercase())
         .unwrap_or_default();
 
-    // 1. `SET ...` (NAMES, CHARACTER SET, SESSION, GLOBAL, autocommit, sql_mode, etc.)
+    // 1. `SET PASSWORD [FOR <user>] [=] '<new_pw>'` OR generic `SET ...` (NAMES, autocommit, etc.)
     if w0 == "SET" {
+        if w1 == "PASSWORD" {
+            return handle_sql_set_password(session, shared, clean).map(Some);
+        }
         let lower = clean.to_ascii_lowercase();
         if lower.contains("autocommit") {
             let wants_off = lower.contains("= 0")
@@ -2692,6 +3119,28 @@ fn try_exec_admin_compat(
             affected_rows: 0,
             last_insert_id: 0,
         }));
+    }
+
+    // 1b. Multi-user SQL statements (`CREATE USER`, `DROP USER`, `ALTER USER`, `GRANT`, `REVOKE`).
+    if w0 == "CREATE" && w1 == "USER" {
+        return handle_sql_create_user(session, shared, clean).map(Some);
+    }
+    if w0 == "DROP" && w1 == "USER" {
+        return handle_sql_drop_user(session, shared, &tokens).map(Some);
+    }
+    if w0 == "ALTER" && w1 == "USER" {
+        return handle_sql_alter_user(session, shared, clean).map(Some);
+    }
+    if w0 == "GRANT" {
+        return handle_sql_grant(session, shared, &tokens).map(Some);
+    }
+    if w0 == "REVOKE" {
+        return handle_sql_revoke(session, shared, &tokens).map(Some);
+    }
+
+    // 1c. `KILL [CONNECTION | QUERY] <conn_id>`
+    if w0 == "KILL" {
+        return handle_sql_kill(session, shared, &tokens).map(Some);
     }
 
     // 2. `USE <db>`
@@ -2713,6 +3162,13 @@ fn try_exec_admin_compat(
 
     // 3. `CREATE DATABASE|SCHEMA [IF NOT EXISTS] <name>`
     if w0 == "CREATE" && (w1 == "DATABASE" || w1 == "SCHEMA") {
+        if !session.principal.is_admin() {
+            return Err(WireError::new(
+                1044,
+                "42000",
+                "Access denied: admin role required for CREATE DATABASE",
+            ));
+        }
         let mut idx = 2usize;
         let mut if_not_exists = false;
         if tokens.len() >= 5
@@ -2753,6 +3209,13 @@ fn try_exec_admin_compat(
 
     // 4. `DROP DATABASE|SCHEMA [IF EXISTS] <name>`
     if w0 == "DROP" && (w1 == "DATABASE" || w1 == "SCHEMA") {
+        if !session.principal.is_admin() {
+            return Err(WireError::new(
+                1044,
+                "42000",
+                "Access denied: admin role required for DROP DATABASE",
+            ));
+        }
         let mut idx = 2usize;
         let mut if_exists = false;
         if tokens.len() >= 4
@@ -2783,15 +3246,74 @@ fn try_exec_admin_compat(
         }));
     }
 
-    // 5. `SHOW DATABASES | TABLES | FULL TABLES | VARIABLES | STATUS | WARNINGS | COLLATION`
+    // 5. `SHOW DATABASES | TABLES | FULL TABLES | USERS | PROCESSLIST | CREATE TABLE | INDEX | VARIABLES | STATUS | WARNINGS | COLLATION | COLUMNS`
     if w0 == "SHOW" {
         if w1 == "DATABASES" || w1 == "SCHEMAS" {
-            let dbs = shared.list_databases();
+            let dbs: Vec<String> = shared
+                .list_databases()
+                .into_iter()
+                .filter(|d| session.principal.can_access_db(d))
+                .collect();
             let rows = dbs.into_iter().map(|d| vec![Value::Text(d)]).collect();
             return Ok(Some(QueryOutcome::Rows {
                 columns: vec!["Database".to_string()],
                 rows,
             }));
+        }
+        if w1 == "USERS" {
+            if !session.principal.is_admin() {
+                return Err(WireError::new(
+                    1044,
+                    "42000",
+                    "Access denied: admin role required for SHOW USERS",
+                ));
+            }
+            let users = shared.auth_store.list_users();
+            let rows = users
+                .into_iter()
+                .map(|u| {
+                    vec![
+                        Value::Text(u.username),
+                        Value::Text(u.role.as_str().to_string()),
+                        Value::Text(u.databases.join(",")),
+                        Value::Timestamp(u.created_at),
+                        Value::Timestamp(u.updated_at),
+                    ]
+                })
+                .collect();
+            return Ok(Some(QueryOutcome::Rows {
+                columns: vec![
+                    "User".to_string(),
+                    "Role".to_string(),
+                    "Databases".to_string(),
+                    "Created_at".to_string(),
+                    "Updated_at".to_string(),
+                ],
+                rows,
+            }));
+        }
+        if w1 == "PROCESSLIST" || (w1 == "FULL" && w2 == "PROCESSLIST") {
+            return handle_show_processlist(session, shared).map(Some);
+        }
+        if w1 == "CREATE" && w2 == "TABLE" {
+            if let Some(raw_tbl) = tokens.get(3) {
+                return handle_show_create_table(session, shared, raw_tbl).map(Some);
+            }
+            return Err(WireError::new(
+                1064,
+                "42000",
+                "Expected table name in SHOW CREATE TABLE",
+            ));
+        }
+        if matches!(w1.as_str(), "INDEX" | "INDEXES" | "KEYS") && (w2 == "FROM" || w2 == "IN") {
+            if let Some(raw_tbl) = tokens.get(3) {
+                return handle_show_index(session, shared, raw_tbl).map(Some);
+            }
+            return Err(WireError::new(
+                1064,
+                "42000",
+                "Expected table name in SHOW INDEX FROM",
+            ));
         }
         if w1 == "TABLES" || (w1 == "FULL" && w2 == "TABLES") {
             let full = w1 == "FULL";
@@ -4947,6 +5469,729 @@ fn dtype_to_info_schema_meta(dt: DataType) -> (&'static str, &'static str, bool,
         DataType::Jsonb => ("json", "json", true, false),
         DataType::Vector(_) => ("blob", "blob", false, false),
     }
+}
+
+// ======================================================================
+// SQL Multi-User Management & SQL Admin Sugar (`SHOW CREATE TABLE`, `SHOW INDEX`,
+// `SHOW PROCESSLIST`, `KILL`)
+// ======================================================================
+
+/// Quote-aware token splitter for SQL admin/user statements (`'...'` and `"..."` literals
+/// preserve embedded spaces/punctuation; `=` is emitted as its own token outside quotes).
+fn split_sql_admin_tokens(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            let mut buf = String::new();
+            while i < len {
+                if bytes[i] == b'\\' && quote != b'`' && i + 1 < len {
+                    buf.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    if i < len && bytes[i] == quote {
+                        buf.push(quote as char);
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let ch = sql[i..].chars().next().unwrap();
+                buf.push(ch);
+                i += ch.len_utf8();
+            }
+            out.push(buf);
+            continue;
+        }
+        if b == b'=' {
+            out.push("=".to_string());
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        out.push(sql[start..i].to_string());
+    }
+    out
+}
+
+fn handle_sql_create_user(
+    session: &Session,
+    shared: &ServerShared,
+    sql: &str,
+) -> Result<QueryOutcome, WireError> {
+    if !session.principal.is_admin() {
+        return Err(WireError::new(
+            1044,
+            "42000",
+            "Access denied: admin role required for CREATE USER",
+        ));
+    }
+    let toks = split_sql_admin_tokens(sql);
+    let mut idx = 2usize; // after CREATE USER
+    let mut if_not_exists = false;
+    if toks.len() >= 5
+        && toks[2].eq_ignore_ascii_case("IF")
+        && toks[3].eq_ignore_ascii_case("NOT")
+        && toks[4].eq_ignore_ascii_case("EXISTS")
+    {
+        if_not_exists = true;
+        idx = 5;
+    }
+    let Some(username) = toks.get(idx).cloned() else {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Expected username in CREATE USER",
+        ));
+    };
+    idx += 1;
+
+    let mut password: Option<String> = None;
+    let mut role = UserRole::ReadWrite;
+    let mut databases: Vec<String> = Vec::new();
+
+    while idx < toks.len() {
+        if toks[idx].eq_ignore_ascii_case("IDENTIFIED")
+            && toks.get(idx + 1).is_some_and(|s| s.eq_ignore_ascii_case("BY"))
+        {
+            let Some(pw) = toks.get(idx + 2) else {
+                return Err(WireError::new(
+                    1064,
+                    "42000",
+                    "Expected password after IDENTIFIED BY",
+                ));
+            };
+            password = Some(pw.clone());
+            idx += 3;
+        } else if toks[idx].eq_ignore_ascii_case("ROLE") {
+            let Some(r_str) = toks.get(idx + 1) else {
+                return Err(WireError::new(
+                    1064,
+                    "42000",
+                    "Expected role (admin|readwrite|readonly) after ROLE",
+                ));
+            };
+            role = UserRole::parse_str(r_str).ok_or_else(|| {
+                WireError::new(
+                    1064,
+                    "42000",
+                    format!("Unknown role '{r_str}' (expected admin|readwrite|readonly)"),
+                )
+            })?;
+            idx += 2;
+        } else if toks[idx].eq_ignore_ascii_case("ON") {
+            let Some(db_spec) = toks.get(idx + 1) else {
+                return Err(WireError::new(
+                    1064,
+                    "42000",
+                    "Expected database name or '*' after ON",
+                ));
+            };
+            for part in db_spec.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    databases.push(p.to_string());
+                }
+            }
+            idx += 2;
+        } else {
+            return Err(WireError::new(
+                1064,
+                "42000",
+                format!("Unexpected token '{}' in CREATE USER", toks[idx]),
+            ));
+        }
+    }
+
+    let Some(pw) = password else {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "CREATE USER requires IDENTIFIED BY '<password>'",
+        ));
+    };
+
+    shared
+        .auth_store
+        .create_user(&username, &pw, role, databases, if_not_exists)
+        .map_err(|e| WireError::new(1396, "HY000", e))?;
+    Ok(QueryOutcome::Ok {
+        affected_rows: 1,
+        last_insert_id: 0,
+    })
+}
+
+fn handle_sql_drop_user(
+    session: &Session,
+    shared: &ServerShared,
+    tokens: &[&str],
+) -> Result<QueryOutcome, WireError> {
+    if !session.principal.is_admin() {
+        return Err(WireError::new(
+            1044,
+            "42000",
+            "Access denied: admin role required for DROP USER",
+        ));
+    }
+    let mut idx = 2usize;
+    let mut if_exists = false;
+    if tokens.len() >= 4
+        && tokens[2].eq_ignore_ascii_case("IF")
+        && tokens[3].eq_ignore_ascii_case("EXISTS")
+    {
+        if_exists = true;
+        idx = 4;
+    }
+    let Some(username) = tokens.get(idx) else {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Expected username in DROP USER",
+        ));
+    };
+    shared
+        .auth_store
+        .drop_user(username, if_exists)
+        .map_err(|e| WireError::new(1396, "HY000", e))?;
+    Ok(QueryOutcome::Ok {
+        affected_rows: 1,
+        last_insert_id: 0,
+    })
+}
+
+fn handle_sql_alter_user(
+    session: &Session,
+    shared: &ServerShared,
+    sql: &str,
+) -> Result<QueryOutcome, WireError> {
+    if !session.principal.is_admin() {
+        return Err(WireError::new(
+            1044,
+            "42000",
+            "Access denied: admin role required for ALTER USER",
+        ));
+    }
+    let toks = split_sql_admin_tokens(sql);
+    let Some(username) = toks.get(2).cloned() else {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Expected username in ALTER USER",
+        ));
+    };
+    let mut idx = 3usize;
+    let mut new_pw: Option<String> = None;
+    let mut new_role: Option<UserRole> = None;
+
+    while idx < toks.len() {
+        if toks[idx].eq_ignore_ascii_case("IDENTIFIED")
+            && toks.get(idx + 1).is_some_and(|s| s.eq_ignore_ascii_case("BY"))
+        {
+            let Some(pw) = toks.get(idx + 2) else {
+                return Err(WireError::new(
+                    1064,
+                    "42000",
+                    "Expected password after IDENTIFIED BY",
+                ));
+            };
+            new_pw = Some(pw.clone());
+            idx += 3;
+        } else if toks[idx].eq_ignore_ascii_case("ROLE") {
+            let Some(r_str) = toks.get(idx + 1) else {
+                return Err(WireError::new(
+                    1064,
+                    "42000",
+                    "Expected role after ROLE",
+                ));
+            };
+            let r = UserRole::parse_str(r_str).ok_or_else(|| {
+                WireError::new(
+                    1064,
+                    "42000",
+                    format!("Unknown role '{r_str}' (expected admin|readwrite|readonly)"),
+                )
+            })?;
+            new_role = Some(r);
+            idx += 2;
+        } else {
+            return Err(WireError::new(
+                1064,
+                "42000",
+                format!("Unexpected token '{}' in ALTER USER", toks[idx]),
+            ));
+        }
+    }
+
+    if new_pw.is_none() && new_role.is_none() {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "ALTER USER requires IDENTIFIED BY '<pw>' and/or ROLE <role>",
+        ));
+    }
+    shared
+        .auth_store
+        .alter_user(&username, new_pw.as_deref(), new_role)
+        .map_err(|e| WireError::new(1396, "HY000", e))?;
+    Ok(QueryOutcome::Ok {
+        affected_rows: 1,
+        last_insert_id: 0,
+    })
+}
+
+fn handle_sql_set_password(
+    session: &Session,
+    shared: &ServerShared,
+    sql: &str,
+) -> Result<QueryOutcome, WireError> {
+    let toks = split_sql_admin_tokens(sql);
+    let mut idx = 2usize; // after SET PASSWORD
+    let target_user = if toks.get(idx).is_some_and(|s| s.eq_ignore_ascii_case("FOR")) {
+        let Some(u) = toks.get(idx + 1) else {
+            return Err(WireError::new(
+                1064,
+                "42000",
+                "Expected username after SET PASSWORD FOR",
+            ));
+        };
+        idx += 2;
+        u.clone()
+    } else {
+        session.principal.username.clone()
+    };
+    if toks.get(idx).is_some_and(|s| s == "=") {
+        idx += 1;
+    }
+    let Some(new_pw) = toks.get(idx) else {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Expected password string in SET PASSWORD",
+        ));
+    };
+
+    let is_self = target_user.eq_ignore_ascii_case(&session.principal.username);
+    if !is_self && !session.principal.is_admin() {
+        return Err(WireError::new(
+            1044,
+            "42000",
+            "Access denied: admin role required to change another user's password",
+        ));
+    }
+    shared
+        .auth_store
+        .set_password(&target_user, new_pw)
+        .map_err(|e| WireError::new(1396, "HY000", e))?;
+    Ok(QueryOutcome::Ok {
+        affected_rows: 1,
+        last_insert_id: 0,
+    })
+}
+
+fn handle_sql_grant(
+    session: &Session,
+    shared: &ServerShared,
+    tokens: &[&str],
+) -> Result<QueryOutcome, WireError> {
+    if !session.principal.is_admin() {
+        return Err(WireError::new(
+            1044,
+            "42000",
+            "Access denied: admin role required for GRANT",
+        ));
+    }
+    // Syntax: GRANT <ALL [PRIVILEGES] | ADMIN | READWRITE | READONLY | SELECT> ON <db|*> TO <user>
+    let Some(on_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("ON")) else {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Expected ON <database> TO <user> in GRANT",
+        ));
+    };
+    let Some(to_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("TO")) else {
+        return Err(WireError::new(1064, "42000", "Expected TO <user> in GRANT"));
+    };
+    if on_pos < 2 || to_pos <= on_pos + 1 || to_pos + 1 >= tokens.len() {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Malformed GRANT syntax (expected: GRANT <role> ON <db|*> TO <user>)",
+        ));
+    }
+    let priv_word = tokens[1];
+    let role = UserRole::parse_str(priv_word).ok_or_else(|| {
+        WireError::new(
+            1064,
+            "42000",
+            format!("Unsupported privilege '{priv_word}' (expected ALL|ADMIN|READWRITE|READONLY|SELECT)"),
+        )
+    })?;
+    let db_target = tokens[on_pos + 1];
+    let user_target = tokens[to_pos + 1];
+    shared
+        .auth_store
+        .grant_db(user_target, Some(role), db_target)
+        .map_err(|e| WireError::new(1396, "HY000", e))?;
+    Ok(QueryOutcome::Ok {
+        affected_rows: 1,
+        last_insert_id: 0,
+    })
+}
+
+fn handle_sql_revoke(
+    session: &Session,
+    shared: &ServerShared,
+    tokens: &[&str],
+) -> Result<QueryOutcome, WireError> {
+    if !session.principal.is_admin() {
+        return Err(WireError::new(
+            1044,
+            "42000",
+            "Access denied: admin role required for REVOKE",
+        ));
+    }
+    // Syntax: REVOKE <priv...> ON <db|*> FROM <user>
+    let Some(on_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("ON")) else {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Expected ON <database> FROM <user> in REVOKE",
+        ));
+    };
+    let Some(from_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("FROM")) else {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Expected FROM <user> in REVOKE",
+        ));
+    };
+    if on_pos < 2 || from_pos <= on_pos + 1 || from_pos + 1 >= tokens.len() {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Malformed REVOKE syntax (expected: REVOKE <priv> ON <db|*> FROM <user>)",
+        ));
+    }
+    let db_target = tokens[on_pos + 1];
+    let user_target = tokens[from_pos + 1];
+    shared
+        .auth_store
+        .revoke_db(user_target, db_target)
+        .map_err(|e| WireError::new(1396, "HY000", e))?;
+    Ok(QueryOutcome::Ok {
+        affected_rows: 1,
+        last_insert_id: 0,
+    })
+}
+
+fn handle_sql_kill(
+    session: &Session,
+    shared: &ServerShared,
+    tokens: &[&str],
+) -> Result<QueryOutcome, WireError> {
+    if !session.principal.is_admin() {
+        return Err(WireError::new(
+            1044,
+            "42000",
+            "Access denied: admin role required for KILL",
+        ));
+    }
+    let id_token = match tokens.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
+        Some("CONNECTION") | Some("QUERY") => tokens.get(2),
+        Some(_) => tokens.get(1),
+        None => None,
+    };
+    let Some(raw_id) = id_token else {
+        return Err(WireError::new(
+            1064,
+            "42000",
+            "Expected connection id after KILL",
+        ));
+    };
+    let conn_id: u32 = raw_id.parse().map_err(|_| {
+        WireError::new(
+            1064,
+            "42000",
+            format!("Invalid connection id '{raw_id}' in KILL"),
+        )
+    })?;
+    if conn_id == session.conn_id {
+        return Err(WireError::new(
+            1095,
+            "HY000",
+            "Cannot KILL own session",
+        ));
+    }
+    let killed = shared
+        .active_sessions
+        .read()
+        .ok()
+        .and_then(|m| m.get(&conn_id).cloned())
+        .map(|e| {
+            e.killed.store(true, Ordering::Release);
+            true
+        })
+        .unwrap_or(false);
+    if !killed {
+        return Err(WireError::new(
+            1094,
+            "HY000",
+            format!("Unknown thread id: {conn_id}"),
+        ));
+    }
+    Ok(QueryOutcome::Ok {
+        affected_rows: 1,
+        last_insert_id: 0,
+    })
+}
+
+fn handle_show_processlist(
+    session: &Session,
+    shared: &ServerShared,
+) -> Result<QueryOutcome, WireError> {
+    if !session.principal.is_admin() {
+        return Err(WireError::new(
+            1044,
+            "42000",
+            "Access denied: admin role required for SHOW PROCESSLIST",
+        ));
+    }
+    let mut entries: Vec<Arc<ActiveSessionEntry>> = shared
+        .active_sessions
+        .read()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    entries.sort_by_key(|e| e.conn_id);
+
+    let rows = entries
+        .into_iter()
+        .map(|e| {
+            let (user, db, state, query) = e.snapshot_with_user();
+            let elapsed_secs = e.started_at.elapsed().as_secs() as i64;
+            vec![
+                Value::Int(i64::from(e.conn_id)),
+                Value::Text(if user.is_empty() {
+                    "anonymous".to_string()
+                } else {
+                    user
+                }),
+                Value::Text(e.protocol.to_string()),
+                if db.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Text(db)
+                },
+                Value::Text(state.clone()),
+                Value::Int(elapsed_secs),
+                Value::Text(state),
+                if query.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Text(query)
+                },
+            ]
+        })
+        .collect();
+
+    Ok(QueryOutcome::Rows {
+        columns: vec![
+            "Id".to_string(),
+            "User".to_string(),
+            "Host".to_string(),
+            "db".to_string(),
+            "Command".to_string(),
+            "Time".to_string(),
+            "State".to_string(),
+            "Info".to_string(),
+        ],
+        rows,
+    })
+}
+
+fn handle_show_create_table(
+    session: &mut Session,
+    shared: &ServerShared,
+    raw_tbl: &str,
+) -> Result<QueryOutcome, WireError> {
+    let catalog = session.ensure_engine(shared)?.catalog_snapshot();
+    let tbl_name = strip_sql_ident_quotes(raw_tbl.trim());
+    let Some(schema) = catalog.get_table(tbl_name) else {
+        return Err(WireError::new(
+            1146,
+            "42S02",
+            format!("Table '{tbl_name}' doesn't exist"),
+        ));
+    };
+
+    // Prefer persisted DDL from `_dinky_catalog` (exact table creation / latest ALTER DDL),
+    // falling back to canonical `TableSchema::to_create_table_sql()`.
+    let mut catalog_ddl: Option<String> = None;
+    if let Some(ref entry) = session.db_entry {
+        if entry.db.table_names().iter().any(|t| t == CATALOG_TABLE) {
+            let hi = vec![0xFFu8; 256];
+            if let Ok(kvs) = entry.db.run_tx(8, |tx| tx.scan_range(CATALOG_TABLE, &[], &hi)) {
+                let mut best_seq = i64::MIN;
+                for (_k, v) in kvs {
+                    if let Ok(vals) = decode_row(&v) {
+                        if let (Some(Value::Int(seq)), Some(Value::Text(ddl))) =
+                            (vals.first(), vals.get(1))
+                        {
+                            if let Ok(stmts) = dinkydb_sql::parse_sql(ddl) {
+                                if let Some(Statement::CreateTable(ct)) = stmts.first() {
+                                    if ct.name.eq_ignore_ascii_case(&schema.name)
+                                        && *seq >= best_seq
+                                    {
+                                        best_seq = *seq;
+                                        catalog_ddl = Some(ddl.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ddl = catalog_ddl.unwrap_or_else(|| schema.to_create_table_sql());
+    Ok(QueryOutcome::Rows {
+        columns: vec!["Table".to_string(), "Create Table".to_string()],
+        rows: vec![vec![Value::Text(schema.name.clone()), Value::Text(ddl)]],
+    })
+}
+
+fn handle_show_index(
+    session: &mut Session,
+    shared: &ServerShared,
+    raw_tbl: &str,
+) -> Result<QueryOutcome, WireError> {
+    let catalog = session.ensure_engine(shared)?.catalog_snapshot();
+    let tbl_name = strip_sql_ident_quotes(raw_tbl.trim());
+    let Some(schema) = catalog.get_table(tbl_name) else {
+        return Err(WireError::new(
+            1146,
+            "42S02",
+            format!("Table '{tbl_name}' doesn't exist"),
+        ));
+    };
+
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let make_row = |non_unique: i64, key_name: &str, seq: i64, col_name: &str, idx_type: &str| {
+        vec![
+            Value::Text(schema.name.clone()),
+            Value::Int(non_unique),
+            Value::Text(key_name.to_string()),
+            Value::Int(seq),
+            Value::Text(col_name.to_string()),
+            Value::Text("A".to_string()),
+            Value::Null,
+            Value::Text(idx_type.to_string()),
+        ]
+    };
+
+    // 1. Primary key columns.
+    let mut pk_seq = 1i64;
+    for col in &schema.columns {
+        if col.primary_key {
+            rows.push(make_row(0, "PRIMARY", pk_seq, &col.name, "BTREE"));
+            pk_seq += 1;
+        }
+    }
+
+    // 2. Column-level UNIQUE constraints (non-PK).
+    for col in &schema.columns {
+        if col.unique && !col.primary_key {
+            let key_name = format!("{}_{}_unique", schema.name, col.name);
+            rows.push(make_row(0, &key_name, 1, &col.name, "BTREE"));
+        }
+    }
+
+    // 3. Table-level UNIQUE constraints.
+    for (ci, constraint) in schema.constraints.iter().enumerate() {
+        if let TableConstraint::Unique { name, columns } = constraint {
+            let key_name = name
+                .clone()
+                .unwrap_or_else(|| format!("{}_unique_{ci}", schema.name));
+            for (si, col_name) in columns.iter().enumerate() {
+                rows.push(make_row(0, &key_name, (si + 1) as i64, col_name, "BTREE"));
+            }
+        }
+    }
+
+    // 4. Secondary / Vector / BM25 indexes persisted in `_dinky_catalog`.
+    if let Some(ref entry) = session.db_entry {
+        if entry.db.table_names().iter().any(|t| t == CATALOG_TABLE) {
+            let hi = vec![0xFFu8; 256];
+            if let Ok(kvs) = entry.db.run_tx(8, |tx| tx.scan_range(CATALOG_TABLE, &[], &hi)) {
+                let mut catalog_indexes = Vec::new();
+                for (_k, v) in kvs {
+                    if let Ok(vals) = decode_row(&v) {
+                        if let (Some(Value::Int(seq)), Some(Value::Text(ddl))) =
+                            (vals.first(), vals.get(1))
+                        {
+                            if let Ok(stmts) = dinkydb_sql::parse_sql(ddl) {
+                                if let Some(Statement::CreateIndex(ci)) = stmts.into_iter().next() {
+                                    if ci.table.eq_ignore_ascii_case(&schema.name) {
+                                        catalog_indexes.push((*seq, ci));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catalog_indexes.sort_by_key(|(s, _)| *s);
+                for (_, ci) in catalog_indexes {
+                    let non_unique = if ci.unique { 0 } else { 1 };
+                    let idx_type = match ci.using {
+                        IndexMethod::BTree => "BTREE",
+                        IndexMethod::Vamana => "VAMANA",
+                        IndexMethod::Bm25 => "BM25",
+                    };
+                    for (si, col) in ci.columns.iter().enumerate() {
+                        rows.push(make_row(
+                            non_unique,
+                            &ci.name,
+                            (si + 1) as i64,
+                            &col.name,
+                            idx_type,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(QueryOutcome::Rows {
+        columns: vec![
+            "Table".to_string(),
+            "Non_unique".to_string(),
+            "Key_name".to_string(),
+            "Seq_in_index".to_string(),
+            "Column_name".to_string(),
+            "Collation".to_string(),
+            "Cardinality".to_string(),
+            "Index_type".to_string(),
+        ],
+        rows,
+    })
 }
 
 fn handle_show_columns(

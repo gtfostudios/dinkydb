@@ -23,8 +23,8 @@ use dinkydb_math::{
 use dinkydb_net::{connect_tuned_tcp, is_loopback_ip, CidrSet, SocketRole};
 use dinkydb_sec::{ensure_confined_path, fill_entropy_bytes, validate_relative_path};
 use dinkydb_server::{
-    read_frame, write_frame_adaptive, ColumnarMorsel, DatabaseInfo, FleetServerStatus, Request,
-    Response, ServerError, SqlResponse, DEFAULT_DINKY_RPC_PORT, DEFAULT_DINKY_RPC_SOCKET,
+    read_frame, write_frame_adaptive, ClientError, ColumnarMorsel, DatabaseInfo, FleetServerStatus,
+    Request, Response, ServerError, SqlResponse, DEFAULT_DINKY_RPC_PORT, DEFAULT_DINKY_RPC_SOCKET,
     DEFAULT_DINKY_UNIX_SOCKET,
 };
 use thiserror::Error;
@@ -78,6 +78,10 @@ impl WireClientError {
             ErrorKind::General => "HY000",
         };
         Self::new(kind, state, raw)
+    }
+
+    pub fn from_client_err(err: ClientError) -> Self {
+        Self::from_server_err(ServerError::from(err))
     }
 
     pub fn from_server_err(err: ServerError) -> Self {
@@ -1307,7 +1311,7 @@ impl WorkerSession {
     }
 
     fn send_raw_rpc(&mut self, req: &Request) -> Result<Response, WireClientError> {
-        let (op, payload) = req.encode().map_err(WireClientError::from_server_err)?;
+        let (op, payload) = req.encode().map_err(WireClientError::from_client_err)?;
         let sent_bytes = (28 + payload.len()) as u64;
         let (resp_op, resp_payload) = {
             let Some(ref mut live) = self.transport else {
@@ -1318,16 +1322,16 @@ impl WorkerSession {
                 ));
             };
             write_frame_adaptive(&mut live.writer, op, &payload, live.is_tcp)
-                .map_err(WireClientError::from_server_err)?;
+                .map_err(WireClientError::from_client_err)?;
             let (rop, _flags, rbuf) =
-                read_frame(&mut live.reader).map_err(WireClientError::from_server_err)?;
+                read_frame(&mut live.reader).map_err(WireClientError::from_client_err)?;
             (rop, rbuf)
         };
         self.bytes_sent = self.bytes_sent.saturating_add(sent_bytes);
         self.bytes_received = self
             .bytes_received
             .saturating_add((28 + resp_payload.len()) as u64);
-        Response::decode(resp_op, &resp_payload).map_err(WireClientError::from_server_err)
+        Response::decode(resp_op, &resp_payload).map_err(WireClientError::from_client_err)
     }
 
     fn rpc_with_retry(&mut self, req: &Request) -> Result<Response, WireClientError> {
