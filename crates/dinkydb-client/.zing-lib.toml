@@ -1,0 +1,39 @@
+name = "dinkydb-client"
+tier = "private"
+lang = "rust"
+bindings = ["rust"]
+capabilities = [
+  "dnky-v2",
+  "rpc-client",
+  "sql-client",
+  "tls13-tofu",
+  "cert-pinning",
+  "sql-safety-classifier",
+  "multi-user-acl",
+  "cancel-handle",
+  "android-ready",
+]
+synonyms = [
+  "dinkydb",
+  "client",
+  "wire-protocol",
+  "classify-sql",
+  "tofu",
+  "mobile-db-client",
+  "DinkyClient",
+  "DinkyCancelHandle",
+]
+replaces = []
+docs_refs = ["RUST_OPTIMIZATION_AND_BEST_PRACTICES.md#6", "SECURITY_AND_SANDBOX_STANDARD.md"]
+notes = "Thin #![forbid(unsafe_code)] DNKY v2 binary RPC/SQL client, wire framing, TLS 1.3 TOFU SHA-256 pinning (rustls), multi-user Argon2id ACL RPCs, cancellable queries (DinkyCancelHandle), and 3-tier SQL pre-flight safety classifier (classify_sql) with zero embedded storage/SQL engine dependencies."
+
+[profiles]
+default = ["tls"]
+plaintext = []
+
+[recipes]
+rust = """
+dinkydb-client = { path = "../dinkydb/crates/dinkydb-client" }
+
+use dinkydb_client::{DinkyClient, DinkyCancelHandle, safety::classify_sql};
+"""
