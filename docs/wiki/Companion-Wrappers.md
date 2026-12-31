@@ -37,21 +37,21 @@ dinkydump --version
 
 | Wrapper | Maps To | Classic Equivalent | Notes |
 | :--- | :--- | :--- | :--- |
-| `dinkydump` | `dinky dump` | `mysqldump`, `pg_dump` | Streaming SQL dump, `--all-databases`, `.zst`/`.gz`, `--dry-run`, `--ai` |
+| [[dinkydump]] | `dinky dump` | `mysqldump`, `pg_dump` | Streaming SQL dump, `--all-databases`, `.zst`/`.gz`, `--dry-run`, `--ai` |
 | `dinkyrestore` | `dinky restore` | `pg_restore`, `mysqlimport` | SQL replay and CSV/TSV/NDJSON loader with `--ai` |
 | `dinkybackup` | `dinky backup` | `pg_basebackup`, `mariabackup` | Local MVCC snapshot or live remote `DNKY` v2 binary backup |
 | `dinkyexport` | `dinky export` | `COPY TO`, `INTO OUTFILE` | Streaming table or query export to CSV, TSV, NDJSON, or SQL |
-| `dinkyadmin` | `dinky admin` | `mysqladmin` | Remote health, stats, `create-db`, `drop-db`, `clone-db`, `backup-db`, `queries`, `kill` |
-| `dinkycheck` | `dinky check` | `mysqlcheck`, `pg_amcheck` | Offline BLAKE3 page, superblock, WAL, and B+Tree integrity audit |
+| [[dinkyadmin]] | `dinky admin` | `mysqladmin` | Remote health, stats, `create-db`, `drop-db`, `clone-db`, `backup-db`, `queries`, `kill` |
+| [[dinkycheck]] | `dinky check` | `mysqlcheck`, `pg_amcheck` | Offline BLAKE3 page, superblock, WAL, and B+Tree integrity audit |
 | `dinkytop` | `dinky top` | `mytop`, `pg_activity` | Live server telemetry (`--ai` implies `--once`) |
-| `dinkybench` | `dinky bench` | `pgbench`, `mysqlslap` | Built-in local OLTP read/write micro-benchmark |
+| [[dinkybench]] | `dinky bench` | `pgbench`, `mysqlslap` | Built-in local OLTP read/write micro-benchmark |
 | `dinkydiff` | `dinky diff` | `sqldiff` | BLAKE3 `ProllyTree` `O(diff)` schema and row diff |
-| `dinkykb` | `dinky kb` | Built-in KB engine | Persistent Markdown BM25 knowledge-base indexer and search |
+| [[dinkykb]] | `dinky kb` | Built-in KB engine | Persistent Markdown BM25 knowledge-base indexer and search |
 | `dinkyd` | `dinky serve` | `mysqld`, `postgres` | Multi-database SQL and `DNKY` v2 server daemon |
-| `dinkysync` | `dinky sync` | DinkyDB native | O(diff) BLAKE3 Prolly table and database delta synchronization |
-| `dinkypax` | `dinky pax` | DinkyDB native | Cold PAX columnar compaction and BRIN/Grafite/learned-index inspection |
+| [[dinkysync]] | `dinky sync` | DinkyDB native | O(diff) BLAKE3 Prolly table and database delta synchronization |
+| [[dinkypax]] | `dinky pax` | DinkyDB native | Cold PAX columnar compaction and BRIN/Grafite/learned-index inspection |
 
-Subcommands without a top-level wrapper (`init`, `inspect`, `exec`, `explain`, `schema`, `recover`, `patch`, `branch`, `search`, `index`, `live`, `json`, `migrate`, `vacuum`, `analyze`, `wal`, `kms`, `config`, `ready`, `convert`, `docs`, `mcp`, `completions`) remain under `dinky <subcommand>` to keep `PATH` clean.
+Subcommands without a top-level wrapper (`init`, `inspect`, `exec`, `explain`, `schema`, `recover`, `patch`, `branch`, `search`, `index`, `live`, `json`, [[dinky migrate|dinky-migrate]], `vacuum`, `analyze`, `wal`, `kms`, `config`, `ready`, `convert`, `docs`, `mcp`, `completions`) remain under `dinky <subcommand>` to keep `PATH` clean.
 
 ## How Multi-Call Dispatch Works
 
@@ -81,6 +81,14 @@ dinky completions fish > ~/.config/fish/completions/dinky.fish
 ## See Also
 
 - [[dinky CLI|dinky-CLI]]
+- [[dinkydump]]
+- [[dinkyadmin]]
+- [[dinkycheck]]
+- [[dinkybench]]
+- [[dinkysync]]
+- [[dinkypax]]
+- [[dinky migrate|dinky-migrate]]
+- [[dinkykb]]
 - [[Dump, Restore, and Export|Dump-Restore-and-Export]]
 - [[Sync, Branching, and HTAP Tools|Sync-Branching-and-HTAP-Tools]]
 - [[Running dinky serve|Running-dinky-serve]]
