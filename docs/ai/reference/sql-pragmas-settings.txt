@@ -1,10 +1,12 @@
-@topic name=sql-pragmas-settings kind=SQL feature=Built-in items=35
-#items[35/35]	item	syntax	scope	default	toml_key	summary
+@topic name=sql-pragmas-settings kind=SQL feature=Built-in items=37
+#items[37/37]	item	syntax	scope	default	toml_key	summary
 PRAGMA	Unsupported (omitted by design)	SQL	N/A	`dinkydb.toml` / `ALTER DATABASE SET`	Intentionally omitted in `dinkydb-sql`.
-ALTER DATABASE SET work_mem_bytes	ALTER DATABASE SET work_mem_bytes = <int>	DB runtime	`16777216` (16 MiB)	memory.work_mem_mib	Sets the spill threshold in bytes for Grace hash join and external merge sort on the current `QueryEngine`.
-ALTER DATABASE SET <custom_key>	ALTER DATABASE SET <key> = <expr>	DB runtime	Unset	None	Stores an arbitrary key-value setting in `engine.db_settings` for the active database handle.
+ALTER DATABASE SET work_mem_bytes	ALTER DATABASE SET work_mem_bytes = <int>	DB runtime (in-memory)	`16777216` (16 MiB)	memory.work_mem_mib	Sets the spill threshold in bytes for Grace hash join and external merge sort on the current `QueryEngine`.
+ALTER DATABASE SET <custom_key>	ALTER DATABASE SET <key> = <expr>	DB runtime (in-memory)	Unset	None	Stores an arbitrary key-value setting in `state.db_settings` in memory only for the active database handle (not persisted across reopen).
 SET CONSTRAINTS ALL DEFERRED	SET CONSTRAINTS ALL DEFERRED	Tx / Session	IMMEDIATE	None	Defers validation of `DEFERRABLE` foreign key constraints until `COMMIT`.
 SET CONSTRAINTS ALL IMMEDIATE	SET CONSTRAINTS ALL IMMEDIATE	Tx / Session	IMMEDIATE	None	Restores immediate per-statement checking of foreign key constraints.
+SET ...	SET NAMES|CHARACTER SET|SESSION|GLOBAL|autocommit ...	Wire SQL	OK (only `autocommit` mutates)	None	Intercepted by `wire_sql.rs` for any `SET` statement (`SET NAMES`, `SET CHARACTER SET`, `SET SESSION`, `SET GLOBAL`, `SET sql_mode`, `SET autocommit = ...`).
+`START TRANSACTION` / `BEGIN|COMMIT|ROLLBACK WORK`	`START TRANSACTION`, `BEGIN WORK`, `COMMIT WORK`, `ROLLBACK WORK`	Wire SQL (tx aliases)	Normalized to `BEGIN`/`COMMIT`/`ROLLBACK`	None	Wire-server transaction aliases normalized in `wire_sql.rs` to `BEGIN`, `COMMIT`, and `ROLLBACK`.
 _dinky_catalog	Internal table (DDL, counters, triggers, live views)	Storage engine	Always present	dinky inspect --deep	Reserved internal storage table holding persisted DDL statements, `O(log N)` sequence/rowid counters (`rowid:<table>`), triggers, live view definitions, and Vamana/BM25/R-Tree index metadata.
 _dinky_stats	Internal table (`ANALYZE` table/column stats)	Storage engine	Created by `ANALYZE`	dinky analyze	Reserved internal storage table holding table and column statistics collected by `ANALYZE` for cost-based query optimization.
 USE	USE <db>	Wire SQL	default	DINKY_DB	Switches the active database for the current `dinkydb-server` session.

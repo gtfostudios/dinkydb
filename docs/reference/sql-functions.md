@@ -8,7 +8,7 @@ Reference for every scalar function, aggregate function, window function, window
 
 ## Overview
 
-Scalar functions are dispatched case-insensitively in `crates/dinkydb-exec/src/expr.rs`. Aggregate functions and window functions are executed in `crates/dinkydb-exec/src/engine.rs` with support for `ROWS`, `RANGE`, and `GROUPS` frames. Collations are resolved in `crates/dinkydb-exec/src/collation.rs` via a zero-allocation fast path for built-in collations, caller-registered custom comparators in `CollationRegistry`, and optional ICU4X BCP-47 locale collation behind `--features locale-icu`.
+Scalar functions are dispatched case-insensitively in `crates/dinkydb-exec/src/expr.rs`. Aggregate functions (6) and window-callable functions (16: 11 dedicated window functions plus 5 aggregates; `GROUP_CONCAT` is not window-callable) are executed in `crates/dinkydb-exec/src/engine.rs` with support for `ROWS`, `RANGE`, and `GROUPS` frames. Collations are resolved in `crates/dinkydb-exec/src/collation.rs` via a zero-allocation fast path for built-in collations, caller-registered custom comparators in `CollationRegistry`, and optional ICU4X BCP-47 locale collation behind `--features locale-icu`.
 
 ## Summary Table
 
@@ -90,7 +90,7 @@ Scalar functions are dispatched case-insensitively in `crates/dinkydb-exec/src/e
 | `AVG` | `AVG(expr) [OVER (...)]` | Aggregate / Window | None | None |
 | `MIN` | `MIN(expr) [OVER (...)]` | Aggregate / Window | None | None |
 | `MAX` | `MAX(expr) [OVER (...)]` | Aggregate / Window | None | None |
-| `GROUP_CONCAT` | `GROUP_CONCAT(expr [, sep])` | Aggregate | `sep = ','` | None |
+| `GROUP_CONCAT` | `GROUP_CONCAT([DISTINCT] expr [, sep] \| SEPARATOR 'sep')` | Aggregate only (not windowed) | `sep = ','` | None |
 | `ROW_NUMBER` | `ROW_NUMBER() OVER (...)` | Window | None | None |
 | `RANK` | `RANK() OVER (...)` | Window | None | None |
 | `DENSE_RANK` | `DENSE_RANK() OVER (...)` | Window | None | None |
@@ -108,7 +108,7 @@ Scalar functions are dispatched case-insensitively in `crates/dinkydb-exec/src/e
 | `+` / `-` / `*` / `/` / `%` | `a + b`, `-a`, `+a`, `a % b` | Arithmetic ops | None | None |
 | `\|\|` | `a \|\| b` | String concat op | None | None |
 | `->` / `->>` / `@>` | `doc->'k'`, `doc->>'k'`, `doc @> sub` | JSONB ops | None | None |
-| `LIKE` | `s LIKE pattern` | Pattern op | None | None |
+| `LIKE` | `s LIKE pattern` | Pattern op (case-sensitive) | No `ESCAPE` | None |
 | `BINARY` | `COLLATE BINARY` | Collation | Default | None |
 | `NOCASE` | `COLLATE NOCASE` | Collation | None | None |
 | `RTRIM` | `COLLATE RTRIM` | Collation | None | None |
@@ -131,7 +131,7 @@ SELECT
     ) AS rolling_total
 FROM items
 WHERE payload @> '{"active":true}'
-  AND name COLLATE NOCASE LIKE 'alpha%';
+  AND LOWER(name) LIKE 'alpha%';
 ```
 
 Enabling full ICU4X locale collation in Cargo:
@@ -147,10 +147,10 @@ dinkydb-exec = { version = "0.1", features = ["locale-icu"] }
 Returns the absolute value of `INT`, `FLOAT`, or `DECIMAL`, returning an error on signed integer overflow.
 
 ### `BM25_MATCH`
-Scores text relevance for a query string against a text value using BM25 tokenization.
+Scores text relevance for a query string against a text value using BM25 tokenization (stopwords stripped, `k1=1.2`, `b=0.75`, fixed `avgdl=20.0`, no IDF term). MySQL-style `MATCH(col) AGAINST(query [IN NATURAL LANGUAGE MODE | IN BOOLEAN MODE])` lowers to `bm25_match(col, query)` in `parser.rs`.
 
 ### `CEIL`
-Returns the smallest integer value not less than the numeric argument.
+Returns the smallest integer value not less than the `INT` or `FLOAT` argument. Rejects `DECIMAL` with a `TypeError`.
 
 ### `CEILING`
 Alias of `CEIL`.
@@ -183,13 +183,13 @@ Alias of `NOW`, returning the current UTC Unix timestamp in seconds.
 Extracts the UTC date string (`YYYY-MM-DD`) from a timestamp or date value.
 
 ### `DATE_ADD`
-Adds a time interval (seconds or internal `__INTERVAL_MONTHS` month/year marker) to a timestamp value.
+Adds a time interval (seconds or internal `__INTERVAL_MONTHS` month/year marker) to a timestamp value. In `parser.rs`, `expr+INTERVAL qty UNIT` lowers to `DATE_ADD`.
 
 ### `DATE_FORMAT`
 Formats a timestamp using format specifiers.
 
 ### `DATE_SUB`
-Subtracts a time interval (seconds or internal `__INTERVAL_MONTHS` month/year marker) from a timestamp value.
+Subtracts a time interval (seconds or internal `__INTERVAL_MONTHS` month/year marker) from a timestamp value. In `parser.rs`, `expr-INTERVAL qty UNIT` lowers to `DATE_SUB`.
 
 ### `DATEDIFF`
 Returns the integer day difference between two date or timestamp values.
@@ -210,7 +210,7 @@ Returns the 1-based position of the first argument in the remaining argument lis
 Returns the 1-based position of `needle` inside a comma-separated string, or `0` if absent.
 
 ### `FLOOR`
-Returns the largest integer value not greater than the numeric argument.
+Returns the largest integer value not greater than the `INT` or `FLOAT` argument. Rejects `DECIMAL` with a `TypeError`.
 
 ### `FROM_UNIXTIME`
 Converts a Unix timestamp in seconds to a formatted UTC timestamp value.
@@ -288,7 +288,7 @@ Replaces all occurrences of `from` with `to` in `s`.
 Returns the last `n` characters of a string.
 
 ### `ROUND`
-Rounds `DECIMAL` (preserving exact arithmetic up to `MAX_DECIMAL_SCALE`) or `FLOAT` to `digits` decimal places.
+Rounds `DECIMAL` (clamping negative `digits` to `0`, up to `MAX_DECIMAL_SCALE` = `28`) or `FLOAT` (rounding to powers of 10 for negative `digits`) to `digits` decimal places.
 
 ### `RPAD`
 Right-pads a string to `len` characters using repeating `pad` characters; truncates if already longer.
@@ -312,7 +312,7 @@ Adds `n` units (`unit`) to a timestamp value.
 Returns the difference between two timestamps expressed in `unit`.
 
 ### `TRIM`
-Removes leading and trailing whitespace from `TEXT`.
+Removes leading and trailing whitespace from `TEXT`. Accepts strictly 1 argument; `TRIM(LEADING|TRAILING|BOTH ch FROM s)` is not supported.
 
 ### `TYPEOF`
 Returns the lowercase runtime type name of a value (e.g. `int`, `text`, `null`).
@@ -357,22 +357,22 @@ Computes squared Euclidean (`L2^2`) distance between two `VECTOR` values.
 Extracts the 4-digit year from a date or timestamp value.
 
 ### `COUNT`
-Counts rows (`COUNT(*)`) or non-`NULL` values (`COUNT(expr)`), as an aggregate or window function.
+Counts rows (`COUNT(*)`) or non-`NULL` values (`COUNT([DISTINCT] expr)`), as an aggregate or window function. `DISTINCT` is ignored in windowed evaluation (`compute_slice_agg`).
 
 ### `SUM`
-Sums numeric values, as an aggregate or window function.
+Sums numeric values (`SUM([DISTINCT] expr)`), as an aggregate or window function. `DISTINCT` is ignored in windowed evaluation.
 
 ### `AVG`
-Computes the arithmetic mean of numeric values, as an aggregate or window function.
+Computes the arithmetic mean of numeric values (`AVG([DISTINCT] expr)`), as an aggregate or window function. `DISTINCT` is ignored in windowed evaluation.
 
 ### `MIN`
-Returns the minimum non-`NULL` value, as an aggregate or window function.
+Returns the minimum non-`NULL` value, as an aggregate or window function. `DISTINCT` is accepted by the parser and ignored.
 
 ### `MAX`
-Returns the maximum non-`NULL` value, as an aggregate or window function.
+Returns the maximum non-`NULL` value, as an aggregate or window function. `DISTINCT` is accepted by the parser and ignored.
 
 ### `GROUP_CONCAT`
-Concatenates non-`NULL` values in a group using an optional second-argument literal separator (defaults to `","`).
+Concatenates non-`NULL` values in a group with optional `DISTINCT` and an optional literal separator (defaults to `","`). `parser.rs` accepts both `GROUP_CONCAT(x, sep)` and MySQL `GROUP_CONCAT([DISTINCT] x SEPARATOR 'sep')`. `GROUP_CONCAT` is not window-callable (`OVER (...)` returns `Unsupported`) and does not support `ORDER BY` inside the call.
 
 ### `ROW_NUMBER`
 Assigns a unique sequential 1-based integer within each window partition.
@@ -426,7 +426,7 @@ String concatenation operator (`BinaryOp::Concat`).
 JSONB operators for member/path lookup (`BinaryOp::JsonGet`), unquoted text extraction (`BinaryOp::JsonGetText`), and JSON containment (`BinaryOp::JsonContains`).
 
 ### `LIKE`
-Linear-time `O(n * m)` pattern matcher supporting `%` (0 or more chars) and `_` (1 char) with SIMD ASCII fast paths.
+Linear-time `O(n * m)` pattern matcher supporting `%` (0 or more chars) and `_` (1 char) with SIMD ASCII fast paths. Case-sensitive and ignores `COLLATE` (`eval_expr_row_collated` does not pass collation to `sql_like_match`). `ESCAPE` and `ILIKE` are not supported.
 
 ### `BINARY`
 Byte/code-point order string collation.
@@ -452,6 +452,9 @@ Thread-safe registry accepting custom comparators via `QueryEngine::register_col
 - Built-in collations take a lock-free, zero-allocation fast path whenever no custom collator is registered.
 - Under `--features locale-icu`, `UNICODE` skips secondary B+Tree prefix normalization so full UCA ordering is never corrupted by index pushdown.
 - `__INTERVAL_MONTHS` is an internal parser sentinel emitted for `DATE_ADD` / `DATE_SUB` month/year intervals, not a user-facing SQL function.
+- `LAST_INSERT_ID()` is rewritten inside `engine.rs` within any `SELECT` query (including queries with `FROM`, CTEs, or subqueries) to the engine's last insert ID literal.
+- `VALUES(col)` inside `ON DUPLICATE KEY UPDATE` is rewritten by `parser.rs` to `excluded.col`.
+- `MATCH(col) AGAINST(query [IN NATURAL LANGUAGE MODE | IN BOOLEAN MODE])` is lowered by `parser.rs` to `bm25_match(col, query)`.
 
 ## Live Diagnostics and Introspection
 
@@ -460,7 +463,9 @@ Thread-safe registry accepting custom comparators via `QueryEngine::register_col
 
 ## Compatibility Deltas and See Also
 
-- `ILIKE` is not implemented in `dinkydb-sql` or `dinkydb-exec`; use `LOWER(col) LIKE LOWER('pat')` or `COLLATE NOCASE` instead.
+- `ILIKE` and `LIKE ... ESCAPE` are not implemented in `dinkydb-sql` or `dinkydb-exec`, and `LIKE` ignores `COLLATE`; use `LOWER(col) LIKE LOWER('pat')` for case-insensitive matching.
 - `IFNULL` accepts 1 or more arguments as an alias of `COALESCE` rather than strictly 2.
-- `GROUP_CONCAT` takes an optional literal separator as its second argument instead of MySQL's `SEPARATOR` keyword.
+- `GROUP_CONCAT` supports both `GROUP_CONCAT(x, sep)` and `GROUP_CONCAT([DISTINCT] x SEPARATOR 'sep')`, but is not window-callable and omits inner `ORDER BY`.
+- `CEIL`/`CEILING` and `FLOOR` reject `DECIMAL`; `ROUND` clamps negative `DECIMAL` `digits` to `0`.
+- Window functions total 16 callable names (11 dedicated functions plus `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`). `DISTINCT` is supported on `COUNT`/`SUM`/`AVG`/`GROUP_CONCAT` aggregates and ignored on `MIN`/`MAX` and windowed aggregates.
 - See also: [sql-ddl-dml.md](sql-ddl-dml.md), [sql-pragmas-settings.md](sql-pragmas-settings.md), [README.md](../../README.md).

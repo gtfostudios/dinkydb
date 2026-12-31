@@ -37,6 +37,8 @@ Promoted subcolumns are chunked into 1024-row blocks aligned with FastLanes tile
 | `JSON_UNQUOTE` | `JSON_UNQUOTE(json_val)` | SQL scalar (`dinkydb-exec`) | None | None |
 | `JSON_CONTAINS` | `JSON_CONTAINS(doc, probe)` | SQL scalar (`dinkydb-exec`) | None | None |
 | `JSON_VALID` | `JSON_VALID(text)` | SQL scalar (`dinkydb-exec`) | None | None |
+| `-> JSON get operator` | `doc -> '$.user'` | SQL binary op (`JsonGet`) | None | None |
+| `->> JSON get text operator` | `doc ->> '$.user'` | SQL binary op (`JsonGetText`) | None | None |
 | `@> containment operator` | `doc @> '{"tier":"pro"}'` | SQL binary op (`JsonContains`) | None | None |
 
 ## Concise Examples
@@ -125,7 +127,13 @@ One-argument SQL scalar function `JSON_UNQUOTE(json_val)` removing surrounding J
 Two-argument SQL scalar function `JSON_CONTAINS(doc, probe)` returning whether `doc` structurally contains `probe`.
 
 ### `JSON_VALID`
-One-argument SQL scalar function `JSON_VALID(text)` returning true when `text` is syntactically valid RFC 8259 JSON.
+One-argument SQL scalar function `JSON_VALID(text)` returning true when `text` is syntactically valid RFC 8259 JSON (enforcing `MAX_DEPTH = 64` via `dinkydb-json-tape`).
+
+### `-> JSON get operator`
+SQL binary operator (`BinaryOp::JsonGet`) extracting the value at a JSON path as compact JSON text.
+
+### `->> JSON get text operator`
+SQL binary operator (`BinaryOp::JsonGetText`) extracting the value at a JSON path as an unquoted SQL scalar (matching `JSON_EXTRACT`).
 
 ### `@> containment operator`
 SQL binary operator (`BinaryOp::JsonContains`) checking whether the left JSON operand contains the right probe document.

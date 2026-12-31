@@ -1,8 +1,8 @@
 @topic name=sql-functions kind=SQL feature=Built-in_(optional_feature_`locale-icu`) items=101
 #items[101/101]	item	syntax	scope	default	toml_key	summary
 ABS	ABS(x)	Scalar	None	None	Returns the absolute value of `INT`, `FLOAT`, or `DECIMAL`, returning an error on signed integer overflow.
-BM25_MATCH	BM25_MATCH(text, query)	Scalar	None	None	Scores text relevance for a query string against a text value using BM25 tokenization.
-CEIL	CEIL(x)	Scalar	None	None	Returns the smallest integer value not less than the numeric argument.
+BM25_MATCH	BM25_MATCH(text, query)	Scalar	None	None	Scores text relevance for a query string against a text value using BM25 tokenization (stopwords stripped, `k1=1.2`, `b=0.75`, fixed `avgdl=20.0`, no IDF term).
+CEIL	CEIL(x)	Scalar	None	None	Returns the smallest integer value not less than the `INT` or `FLOAT` argument.
 CEILING	CEILING(x)	Scalar (alias of `CEIL`)	None	None	Alias of `CEIL`.
 CHAR_LENGTH	CHAR_LENGTH(s)	Scalar (alias of `LENGTH`)	None	None	Alias of `LENGTH`, returning UTF-8 character count for `TEXT`.
 CHARACTER_LENGTH	CHARACTER_LENGTH(s)	Scalar (alias of `LENGTH`)	None	None	Alias of `LENGTH`, returning UTF-8 character count for `TEXT`.
@@ -22,7 +22,7 @@ DAYOFMONTH	DAYOFMONTH(ts)	Scalar (alias of `DAY`)	None	None	Alias of `DAY`.
 DAYOFWEEK	DAYOFWEEK(ts)	Scalar	None	None	Extracts the day-of-week index from a date or timestamp value.
 FIELD	FIELD(val, v1, v2, ...)	Scalar	None	None	Returns the 1-based position of the first argument in the remaining argument list, or `0` if not found or `NULL`.
 FIND_IN_SET	FIND_IN_SET(needle, csv)	Scalar	None	None	Returns the 1-based position of `needle` inside a comma-separated string, or `0` if absent.
-FLOOR	FLOOR(x)	Scalar	None	None	Returns the largest integer value not greater than the numeric argument.
+FLOOR	FLOOR(x)	Scalar	None	None	Returns the largest integer value not greater than the `INT` or `FLOAT` argument.
 FROM_UNIXTIME	FROM_UNIXTIME(secs)	Scalar	None	None	Converts a Unix timestamp in seconds to a formatted UTC timestamp value.
 GREATEST	GREATEST(a, b, ...)	Scalar	None	None	Returns the largest argument using SQL comparison ordering, or `NULL` if any argument is `NULL`.
 HEX	HEX(x)	Scalar	None	None	Encodes an integer, blob, or text value as uppercase hexadecimal `TEXT`.
@@ -48,7 +48,7 @@ NULLIF	NULLIF(a, b)	Scalar	None	None	Returns `NULL` when both arguments compare 
 OCTET_LENGTH	OCTET_LENGTH(x)	Scalar	None	None	Returns byte length for `TEXT`, `BLOB`, or stringified values.
 REPLACE	REPLACE(s, from, to)	Scalar	None	None	Replaces all occurrences of `from` with `to` in `s`.
 RIGHT	RIGHT(s, n)	Scalar	None	None	Returns the last `n` characters of a string.
-ROUND	ROUND(x [, digits])	Scalar	digits = 0	None	Rounds `DECIMAL` (preserving exact arithmetic up to `MAX_DECIMAL_SCALE`) or `FLOAT` to `digits` decimal places.
+ROUND	ROUND(x [, digits])	Scalar	digits = 0	None	Rounds `DECIMAL` (clamping negative `digits` to `0`, up to `MAX_DECIMAL_SCALE` = `28`) or `FLOAT` (rounding to powers of 10 for negative `digits`) to `digits` decimal places.
 RPAD	RPAD(s, len, pad)	Scalar	None	None	Right-pads a string to `len` characters using repeating `pad` characters; truncates if already longer.
 SECOND	SECOND(ts)	Scalar	None	None	Extracts the second (`0..=59`) from a timestamp value.
 SUBSTR	SUBSTR(s, start [, len])	Scalar	To end	None	Returns a 1-based character substring of length `len` (or to the end of the string when omitted).
@@ -71,12 +71,12 @@ VEC_FROMTEXT	VEC_FROMTEXT(s)	Scalar	None	None	Parses a JSON-style float array st
 VEC_L2	VEC_L2(a, b)	Scalar	None	None	Computes Euclidean (`L2`) distance between two `VECTOR` values.
 VEC_L2_SQ	VEC_L2_SQ(a, b)	Scalar	None	None	Computes squared Euclidean (`L2^2`) distance between two `VECTOR` values.
 YEAR	YEAR(ts)	Scalar	None	None	Extracts the 4-digit year from a date or timestamp value.
-COUNT	COUNT(* | expr) [OVER (...)]	Aggregate / Window	None	None	Counts rows (`COUNT(*)`) or non-`NULL` values (`COUNT(expr)`), as an aggregate or window function.
-SUM	SUM(expr) [OVER (...)]	Aggregate / Window	None	None	Sums numeric values, as an aggregate or window function.
-AVG	AVG(expr) [OVER (...)]	Aggregate / Window	None	None	Computes the arithmetic mean of numeric values, as an aggregate or window function.
+COUNT	COUNT(* | expr) [OVER (...)]	Aggregate / Window	None	None	Counts rows (`COUNT(*)`) or non-`NULL` values (`COUNT([DISTINCT] expr)`), as an aggregate or window function.
+SUM	SUM(expr) [OVER (...)]	Aggregate / Window	None	None	Sums numeric values (`SUM([DISTINCT] expr)`), as an aggregate or window function.
+AVG	AVG(expr) [OVER (...)]	Aggregate / Window	None	None	Computes the arithmetic mean of numeric values (`AVG([DISTINCT] expr)`), as an aggregate or window function.
 MIN	MIN(expr) [OVER (...)]	Aggregate / Window	None	None	Returns the minimum non-`NULL` value, as an aggregate or window function.
 MAX	MAX(expr) [OVER (...)]	Aggregate / Window	None	None	Returns the maximum non-`NULL` value, as an aggregate or window function.
-GROUP_CONCAT	GROUP_CONCAT(expr [, sep])	Aggregate	sep = ','	None	Concatenates non-`NULL` values in a group using an optional second-argument literal separator (defaults to `","`).
+GROUP_CONCAT	GROUP_CONCAT([DISTINCT] expr [, sep] | SEPARATOR 'sep')	Aggregate only (not windowed)	sep = ','	None	Concatenates non-`NULL` values in a group with optional `DISTINCT` and an optional literal separator (defaults to `","`).
 ROW_NUMBER	ROW_NUMBER() OVER (...)	Window	None	None	Assigns a unique sequential 1-based integer within each window partition.
 RANK	RANK() OVER (...)	Window	None	None	Assigns 1-based rank with gaps for peer ties inside a window partition.
 DENSE_RANK	DENSE_RANK() OVER (...)	Window	None	None	Assigns 1-based rank without gaps for peer ties inside a window partition.
@@ -94,7 +94,7 @@ ROWS|RANGE|GROUPS	<unit> BETWEEN <start> AND <end>	Window frame	`RANGE UNBOUNDED
 `+` / `-` / `*` / `/` / `%`	`a + b`, `-a`, `+a`, `a % b`	Arithmetic ops	None	None	Arithmetic binary operators (`Add`, `Sub`, `Mul`, `Div`, `Mod`) and unary sign operators (`UnaryOp::Neg`, `UnaryOp::Pos`).
 ||	a || b	String concat op	None	None	String concatenation operator (`BinaryOp::Concat`).
 `->` / `->>` / `@>`	`doc->'k'`, `doc->>'k'`, `doc @> sub`	JSONB ops	None	None	JSONB operators for member/path lookup (`BinaryOp::JsonGet`), unquoted text extraction (`BinaryOp::JsonGetText`), and JSON containment (`BinaryOp::JsonContains`).
-LIKE	s LIKE pattern	Pattern op	None	None	Linear-time `O(n * m)` pattern matcher supporting `%` (0 or more chars) and `_` (1 char) with SIMD ASCII fast paths.
+LIKE	s LIKE pattern	Pattern op (case-sensitive)	No `ESCAPE`	None	Linear-time `O(n * m)` pattern matcher supporting `%` (0 or more chars) and `_` (1 char) with SIMD ASCII fast paths.
 BINARY	COLLATE BINARY	Collation	Default	None	Byte/code-point order string collation.
 NOCASE	COLLATE NOCASE	Collation	None	None	Case-insensitive ASCII/Unicode lowercase folding collation.
 RTRIM	COLLATE RTRIM	Collation	None	None	Compares strings ignoring trailing ASCII space (`' '`) characters.
@@ -115,13 +115,15 @@ SELECT
     ) AS rolling_total
 FROM items
 WHERE payload @> '{"active":true}'
-  AND name COLLATE NOCASE LIKE 'alpha%';
+  AND LOWER(name) LIKE 'alpha%';
 
 @diagnostics
 - Use `SHOW COLLATION` over the `dinkydb-server` wire protocol to confirm the default advertised collation (`utf8mb4_general_ci`).
 - Use `EXPLAIN <query>` to verify whether collation normalization enables a secondary B+Tree index scan.
 
 @deltas
-- `ILIKE` is not implemented in `dinkydb-sql` or `dinkydb-exec`; use `LOWER(col) LIKE LOWER('pat')` or `COLLATE NOCASE` instead.
+- `ILIKE` and `LIKE ... ESCAPE` are not implemented in `dinkydb-sql` or `dinkydb-exec`, and `LIKE` ignores `COLLATE`; use `LOWER(col) LIKE LOWER('pat')` for case-insensitive matching.
 - `IFNULL` accepts 1 or more arguments as an alias of `COALESCE` rather than strictly 2.
-- `GROUP_CONCAT` takes an optional literal separator as its second argument instead of MySQL's `SEPARATOR` keyword.
+- `GROUP_CONCAT` supports both `GROUP_CONCAT(x, sep)` and `GROUP_CONCAT([DISTINCT] x SEPARATOR 'sep')`, but is not window-callable and omits inner `ORDER BY`.
+- `CEIL`/`CEILING` and `FLOOR` reject `DECIMAL`; `ROUND` clamps negative `DECIMAL` `digits` to `0`.
+- Window functions total 16 callable names (11 dedicated functions plus `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`). `DISTINCT` is supported on `COUNT`/`SUM`/`AVG`/`GROUP_CONCAT` aggregates and ignored on `MIN`/`MAX` and windowed aggregates.

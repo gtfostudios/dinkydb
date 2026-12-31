@@ -8,17 +8,19 @@ Reference for database settings, session commands, internal system tables, and w
 
 ## Overview
 
-`dinkydb` does **not** implement SQLite's `PRAGMA` statement. Storage invariants live in the `.dinky` superblock, runtime tuning lives in `dinkydb.toml` (TOML v1.1), per-database execution memory and custom settings use `ALTER DATABASE SET`, and deferrable constraint timing uses `SET CONSTRAINTS`. When running `dinkydb-server`, `crates/dinkydb-server/src/wire_sql.rs` intercepts MySQL-wire session and metadata commands (`USE`, `CREATE/DROP DATABASE|SCHEMA`, `SHOW ...`, `DESCRIBE`, `INFORMATION_SCHEMA`, and `SELECT` session probes).
+`dinkydb` does **not** implement SQLite's `PRAGMA` statement. Storage invariants live in the `.dinky` superblock, runtime tuning lives in `dinkydb.toml` (TOML v1.1), per-database execution memory and custom settings use in-memory `ALTER DATABASE SET`, and deferrable constraint timing uses `SET CONSTRAINTS`. When running `dinkydb-server`, `crates/dinkydb-server/src/wire_sql.rs` intercepts MySQL-wire session and metadata commands (`USE`, `SET ...`, transaction aliases, `CREATE/DROP DATABASE|SCHEMA`, `SHOW ...`, `DESCRIBE`, `INFORMATION_SCHEMA`, and `SELECT` session probes).
 
 ## Summary Table
 
 | Item | Syntax | Context / Scope | Default | TOML / CLI Key |
 | :--- | :--- | :--- | :--- | :--- |
 | `PRAGMA` | Unsupported (omitted by design) | SQL | N/A | `dinkydb.toml` / `ALTER DATABASE SET` |
-| `ALTER DATABASE SET work_mem_bytes` | `ALTER DATABASE SET work_mem_bytes = <int>` | DB runtime | `16777216` (16 MiB) | `memory.work_mem_mib` |
-| `ALTER DATABASE SET <custom_key>` | `ALTER DATABASE SET <key> = <expr>` | DB runtime | Unset | None |
+| `ALTER DATABASE SET work_mem_bytes` | `ALTER DATABASE SET work_mem_bytes = <int>` | DB runtime (in-memory) | `16777216` (16 MiB) | `memory.work_mem_mib` |
+| `ALTER DATABASE SET <custom_key>` | `ALTER DATABASE SET <key> = <expr>` | DB runtime (in-memory) | Unset | None |
 | `SET CONSTRAINTS ALL DEFERRED` | `SET CONSTRAINTS ALL DEFERRED` | Tx / Session | `IMMEDIATE` | None |
 | `SET CONSTRAINTS ALL IMMEDIATE` | `SET CONSTRAINTS ALL IMMEDIATE` | Tx / Session | `IMMEDIATE` | None |
+| `SET ...` | `SET NAMES\|CHARACTER SET\|SESSION\|GLOBAL\|autocommit ...` | Wire SQL | OK (only `autocommit` mutates) | None |
+| `START TRANSACTION` / `BEGIN\|COMMIT\|ROLLBACK WORK` | `START TRANSACTION`, `BEGIN WORK`, `COMMIT WORK`, `ROLLBACK WORK` | Wire SQL (tx aliases) | Normalized to `BEGIN`/`COMMIT`/`ROLLBACK` | None |
 | `_dinky_catalog` | Internal table (DDL, counters, triggers, live views) | Storage engine | Always present | `dinky inspect --deep` |
 | `_dinky_stats` | Internal table (`ANALYZE` table/column stats) | Storage engine | Created by `ANALYZE` | `dinky analyze` |
 | `USE` | `USE <db>` | Wire SQL | `default` | `DINKY_DB` |
@@ -91,16 +93,22 @@ mode = "group_commit"
 Intentionally omitted in `dinkydb-sql`. Attempting to execute `PRAGMA ...` returns a SQL parse error. See the replacement mapping in Section 8.
 
 ### `ALTER DATABASE SET work_mem_bytes`
-Sets the spill threshold in bytes for Grace hash join and external merge sort on the current `QueryEngine`. Must be an integer greater than or equal to `1024`.
+Sets the spill threshold in bytes for Grace hash join and external merge sort on the current `QueryEngine`. Must be an integer greater than or equal to `1024`. Stored in `state.db_settings` in memory only and not persisted to `_dinky_catalog`.
 
 ### `ALTER DATABASE SET <custom_key>`
-Stores an arbitrary key-value setting in `engine.db_settings` for the active database handle. Dotted keys (e.g. `app.feature_flag`) are accepted.
+Stores an arbitrary key-value setting in `state.db_settings` in memory only for the active database handle (not persisted across reopen). Dotted keys (e.g. `app.feature_flag`) are accepted.
 
 ### `SET CONSTRAINTS ALL DEFERRED`
 Defers validation of `DEFERRABLE` foreign key constraints until `COMMIT`.
 
 ### `SET CONSTRAINTS ALL IMMEDIATE`
 Restores immediate per-statement checking of foreign key constraints.
+
+### `SET ...`
+Intercepted by `wire_sql.rs` for any `SET` statement (`SET NAMES`, `SET CHARACTER SET`, `SET SESSION`, `SET GLOBAL`, `SET sql_mode`, `SET autocommit = ...`). Always returns OK; only `autocommit` updates `session.autocommit` (substring check for `= 0`/`=0`/`= off`/`=off`/`= false`/`=false`).
+
+### `START TRANSACTION` / `BEGIN|COMMIT|ROLLBACK WORK`
+Wire-server transaction aliases normalized in `wire_sql.rs` to `BEGIN`, `COMMIT`, and `ROLLBACK`.
 
 ### `_dinky_catalog`
 Reserved internal storage table holding persisted DDL statements, `O(log N)` sequence/rowid counters (`rowid:<table>`), triggers, live view definitions, and Vamana/BM25/R-Tree index metadata. Hidden from `SHOW TABLES`.
@@ -196,6 +204,8 @@ Evaluates system variable probes (`@@version`, `@@version_comment`, `@@max_conne
 
 - `SHOW TABLES` hides internal `_dinky_*` tables so user clients do not accidentally scan or drop `_dinky_catalog` or `_dinky_stats`.
 - Database names in `CREATE/DROP DATABASE` pass `validate_db_name` (maximum 64 characters) to prevent path traversal outside `datadir`.
+- `ATTACH DATABASE` and `VACUUM INTO` are gated by `state.allow_attach` (disabled on `dinky serve`).
+- `ALTER DATABASE SET` values reside in `state.db_settings` in memory only and do not persist to `_dinky_catalog`.
 - `SHOW VARIABLES` and `SHOW STATUS` filter rows using case-insensitive `sql_like_match_ci`, avoiding regex backtracking.
 - Unknown `@@var` probes return an empty string rather than failing client handshakes.
 

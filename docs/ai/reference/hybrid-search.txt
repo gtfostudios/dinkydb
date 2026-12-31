@@ -1,5 +1,5 @@
-@topic name=hybrid-search kind=Search feature=Built-in items=38
-#items[38/38]	item	syntax	scope	default	toml_key	summary
+@topic name=hybrid-search kind=Search feature=Built-in items=39
+#items[39/39]	item	syntax	scope	default	toml_key	summary
 RaBitQCodebook	RaBitQCodebook::new(dim: usize, seed: u64)	dinkydb_search::rabitq	`FWHT_ROUNDS=3`, `QUERY_BIT_PLANES=4`	None	Deterministic orthogonal projection codebook for RaBitQ 1-bit quantization.
 RaBitQCode	pub struct RaBitQCode { bits, norm, dot_q_bar, pop_b }	dinkydb_search::rabitq	None	None	Packed 1-bit binary sign representation for a single rotated vector.
 RotatedQuery	pub struct RotatedQuery { rotated, norm, ... }	dinkydb_search::rabitq	None	None	Pre-rotated and 4-plane uniformly quantized query vector for repeated popcount scoring.
@@ -15,8 +15,9 @@ tokenize	tokenize(text: &str, skip_stopwords: bool) -> Vec<String>	dinkydb_searc
 Posting	pub struct Posting { doc_id: u64, tf: u32 }	dinkydb_search::bm25	None	None	Single document-term entry holding `doc_id: u64` and term frequency `tf: u32`.
 PostingBlock	pub struct PostingBlock { max_doc_id, block_max_bm25_score, ... }	dinkydb_search::bm25	None	None	Fixed-capacity posting block carrying `max_doc_id: u64` and `block_max_bm25_score: f32` skip metadata for Block-Max WAND pruning.
 Bm25SearchStats	pub struct Bm25SearchStats { docs_evaluated, blocks_skipped, blocks_visited, total_query_blocks }	dinkydb_search::bm25	None	None	Diagnostics struct returned by `Bm25Index::search_bm25_with_stats` with `docs_evaluated`, `blocks_skipped`, `blocks_visited`, `total_query_blocks`, and `block_skip_ratio() -> f64`.
-CREATE INDEX ... USING bm25	CREATE INDEX idx ON tbl (col) USING bm25;	SQL DDL (`dinkydb-sql`, `dinkydb-exec`)	`k1=1.2`, `b=0.75`	None	SQL DDL creating an incrementally maintained Block-Max WAND BM25 index on a single `TEXT` column.
-BM25_MATCH	BM25_MATCH(col, query_text)	SQL function (`dinkydb-exec`)	None	None	Two-argument SQL function `BM25_MATCH(col, query_text)` returning the BM25 relevance score for a `TEXT` column.
+CREATE INDEX ... USING bm25	CREATE INDEX idx ON tbl (col) USING bm25;	SQL DDL (`dinkydb-sql`, `dinkydb-exec`)	`k1=1.2`, `b=0.75`, `skip_stopwords=true`	None	SQL DDL creating an incrementally maintained Block-Max WAND BM25 index on a single `TEXT` column.
+BM25_MATCH	BM25_MATCH(col, query_text)	SQL function (`dinkydb-exec`)	`k1=1.2`, `b=0.75`, `avgdl=20.0`, `skip_stopwords=true`	None	Two-argument SQL function `BM25_MATCH(col, query_text)` returning a relevance score for a `TEXT` column.
+MATCH ... AGAINST	MATCH(col) AGAINST(query [IN NATURAL LANGUAGE MODE | IN BOOLEAN MODE])	SQL syntax lowering (`dinkydb-sql`)	Lowers to `BM25_MATCH(col, query)`	None	MySQL-style full-text syntax `MATCH(col) AGAINST(query [IN NATURAL LANGUAGE MODE | IN BOOLEAN MODE])` lowered by the parser (`dinkydb-sql`) to `BM25_MATCH(col, query)`.
 HybridIndex	HybridIndex::new(dim: usize)	dinkydb_search	`rrf_k=60.0`, `rerank_factor=8`	None	Unified hybrid search engine combining `VamanaIndex` and `Bm25Index` via Reciprocal Rank Fusion (`score = sum(1 / (rrf_k + rank))`, 1-based rank).
 DEFAULT_RRF_K	pub const DEFAULT_RRF_K: f32 = 60.0	dinkydb_search	60.0	None	Constant equal to `60.0`, the default Reciprocal Rank Fusion smoothing constant.
 DEFAULT_VAMANA_R	pub const DEFAULT_VAMANA_R: usize = 32	dinkydb_search	32	None	Constant equal to `32`, the default Vamana maximum graph degree (`R`).
@@ -66,5 +67,7 @@ ORDER BY score DESC
 - Use `EXPLAIN` on SQL queries to confirm index routing on `USING vamana`, `USING bm25`, and `USING rtree` tables.
 
 @deltas
-- `VamanaIndex::search` always reranks by exact `f32` squared L2 distance; cosine and dot metrics are evaluated through `VEC_COSINE`, `VEC_DISTANCE_COSINE`, and `VEC_DOT` scalar functions.
+- `VamanaIndex::search` in `dinkydb-search` reranks by exact `f32` squared L2 distance. In `dinkydb-exec`, `VamanaIndexMeta` maintains dual `l2_index` (raw vectors) and `cosine_index` (L2-normalized vectors) graphs so `VEC_COSINE`, `VEC_DISTANCE_COSINE`, `VEC_L2`, and `VEC_L2_SQ` are all pushed down to Vamana (with `LIMIT k` on non-partial indexes); `VEC_DOT` is evaluated only as a scalar function and is not pushed down.
+- `Bm25Index::with_options` defaults to `skip_stopwords = false` in `dinkydb-search`, whereas `dinkydb-exec`'s `Bm25IndexMeta` runs with `skip_stopwords = true` to match scalar `BM25_MATCH` (which uses fixed `avgdl = 20.0` without corpus IDF).
+- `MATCH(col) AGAINST(query [IN NATURAL LANGUAGE MODE | IN BOOLEAN MODE])` lowers to `BM25_MATCH(col, query)`.
 - Compiled SIMD dispatch in `crates/dinkydb-search` uses the vendored workspace crate `dinkydb_hw`.

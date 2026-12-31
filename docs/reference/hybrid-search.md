@@ -8,7 +8,7 @@ Native hybrid search combining RaBitQ 1-bit vector quantization, a single-layer 
 
 ## Overview
 
-`dinkydb-search` implements vector, lexical, and fused hybrid retrieval in pure Rust (`#![forbid(unsafe_code)]`) with runtime SIMD dispatch through `dinkydb_hw`. Vector embeddings are quantized via `RaBitQCodebook` using 3 rounds of Rademacher sign flips and a normalized Fast Walsh-Hadamard Transform, then indexed inside `VamanaIndex` with greedy beam search and exact `f32` L2 squared reranking. Lexical fields are indexed by `Bm25Index` into `BLOCK_SIZE = 64` skip blocks evaluated with rank-safe Block-Max WAND pruning. `HybridIndex` merges vector and BM25 rankings using Reciprocal Rank Fusion (RRF) with smoothing constant `DEFAULT_RRF_K = 60.0`.
+`dinkydb-search` implements vector, lexical, and fused hybrid retrieval in pure Rust (`#![forbid(unsafe_code)]`) with runtime SIMD dispatch through `dinkydb_hw`. Vector embeddings are quantized via `RaBitQCodebook` using 3 rounds of Rademacher sign flips and a normalized Fast Walsh-Hadamard Transform, then indexed inside `VamanaIndex` with greedy beam search and exact `f32` L2 squared reranking. At the SQL execution layer (`dinkydb-exec`), `VamanaIndexMeta` maintains two `VamanaIndex` graphs per index (`l2_index` on raw vectors and `cosine_index` on L2-normalized vectors) so the optimizer pushes down `VEC_COSINE`, `VEC_DISTANCE_COSINE`, `VEC_L2`, and `VEC_L2_SQ` (`VEC_DOT` is not pushed down). Lexical fields are indexed by `Bm25Index` into `BLOCK_SIZE = 64` skip blocks evaluated with rank-safe Block-Max WAND pruning. `HybridIndex` merges vector and BM25 rankings using Reciprocal Rank Fusion (RRF) with smoothing constant `DEFAULT_RRF_K = 60.0`.
 
 Spatial bounding-box queries are backed by `RTreeIndex` and `BBox`, re-exported into `dinkydb-exec::rtree` from `dinkydb_math::spatial` (`MAX_ENTRIES = 16`, `MIN_ENTRIES = 6`). SQL tables expose these engines through `CREATE INDEX ... USING vamana`, `CREATE INDEX ... USING bm25`, `CREATE VIRTUAL TABLE ... USING rtree(...)`, `BM25_MATCH`, and the `VEC_*` scalar functions.
 
@@ -31,8 +31,9 @@ Spatial bounding-box queries are backed by `RTreeIndex` and `BBox`, re-exported 
 | `Posting` | `pub struct Posting { doc_id: u64, tf: u32 }` | `dinkydb_search::bm25` | None | None |
 | `PostingBlock` | `pub struct PostingBlock { max_doc_id, block_max_bm25_score, ... }` | `dinkydb_search::bm25` | None | None |
 | `Bm25SearchStats` | `pub struct Bm25SearchStats { docs_evaluated, blocks_skipped, blocks_visited, total_query_blocks }` | `dinkydb_search::bm25` | None | None |
-| `CREATE INDEX ... USING bm25` | `CREATE INDEX idx ON tbl (col) USING bm25;` | SQL DDL (`dinkydb-sql`, `dinkydb-exec`) | `k1=1.2`, `b=0.75` | None |
-| `BM25_MATCH` | `BM25_MATCH(col, query_text)` | SQL function (`dinkydb-exec`) | None | None |
+| `CREATE INDEX ... USING bm25` | `CREATE INDEX idx ON tbl (col) USING bm25;` | SQL DDL (`dinkydb-sql`, `dinkydb-exec`) | `k1=1.2`, `b=0.75`, `skip_stopwords=true` | None |
+| `BM25_MATCH` | `BM25_MATCH(col, query_text)` | SQL function (`dinkydb-exec`) | `k1=1.2`, `b=0.75`, `avgdl=20.0`, `skip_stopwords=true` | None |
+| `MATCH ... AGAINST` | `MATCH(col) AGAINST(query [IN NATURAL LANGUAGE MODE \| IN BOOLEAN MODE])` | SQL syntax lowering (`dinkydb-sql`) | Lowers to `BM25_MATCH(col, query)` | None |
 | `HybridIndex` | `HybridIndex::new(dim: usize)` | `dinkydb_search` | `rrf_k=60.0`, `rerank_factor=8` | None |
 | `DEFAULT_RRF_K` | `pub const DEFAULT_RRF_K: f32 = 60.0` | `dinkydb_search` | `60.0` | None |
 | `DEFAULT_VAMANA_R` | `pub const DEFAULT_VAMANA_R: usize = 32` | `dinkydb_search` | `32` | None |
@@ -120,7 +121,7 @@ Computes exact cosine similarity between two equal-length `f32` slices via runti
 Single-layer navigable Vamana proximity graph using RaBitQ 1-bit routing and exact `f32` L2 squared reranking. Supports `insert`, `insert_batch_parallel` (passing `threads == 0` uses all CPU cores), `insert_batch_parallel_owned`, tombstone `delete`, lazy `compact`, `recompute_medoid`, `search(query, k, rerank_factor)`, `to_bytes`, and `from_bytes` (`DVAM` v1 binary format). Results are sorted ascending by exact squared L2 distance.
 
 ### `CREATE INDEX ... USING vamana`
-SQL DDL creating an incrementally maintained Vamana vector index on a single `VECTOR`, `BLOB`, or `TEXT` column. Both `ON tbl (col) USING vamana` and `ON tbl USING vamana (col)` syntax forms are accepted. `UNIQUE` is rejected with `USING vamana`.
+SQL DDL creating an incrementally maintained Vamana vector index on a single `VECTOR`, `BLOB`, or `TEXT` column. Both `ON tbl (col) USING vamana` and `ON tbl USING vamana (col)` syntax forms are accepted. `UNIQUE` is rejected with `USING vamana`. In `dinkydb-exec`, `VamanaIndexMeta` maintains dual `VamanaIndex` graphs (`l2_index` on raw vectors and `cosine_index` on L2-normalized vectors), allowing the optimizer to push down `VEC_COSINE DESC`, `VEC_DISTANCE_COSINE ASC`, `VEC_L2 ASC`, and `VEC_L2_SQ ASC` when `LIMIT k` is present on a non-partial index. `VEC_DOT` is not pushed down to Vamana.
 
 ### `Bm25Index`
 Incremental BM25 full-text index partitioned into `BLOCK_SIZE = 64` skip blocks. Supports `new`, `with_options(k1, b, skip_stopwords)`, `index_doc`, `remove_doc`, `refresh_block_scores`, `search_bm25`, `search_bm25_with_stats`, `block_count_for_term`, and `term_block_summaries`. Tracks `avgdl_ref` and scales upper bounds by `max(1.0, avgdl / avgdl_ref)` so block skipping stays rank-safe across incremental inserts.
@@ -147,10 +148,13 @@ Fixed-capacity posting block carrying `max_doc_id: u64` and `block_max_bm25_scor
 Diagnostics struct returned by `Bm25Index::search_bm25_with_stats` with `docs_evaluated`, `blocks_skipped`, `blocks_visited`, `total_query_blocks`, and `block_skip_ratio() -> f64`.
 
 ### `CREATE INDEX ... USING bm25`
-SQL DDL creating an incrementally maintained Block-Max WAND BM25 index on a single `TEXT` column. `UNIQUE` is rejected with `USING bm25`.
+SQL DDL creating an incrementally maintained Block-Max WAND BM25 index on a single `TEXT` column. `UNIQUE` is rejected with `USING bm25`. In `dinkydb-exec`, `Bm25IndexMeta` constructs `Bm25Index::with_options(DEFAULT_K1, DEFAULT_B, true)` (`skip_stopwords = true`) so index positive-hit sets match `eval_bm25_match` stopword filtering.
 
 ### `BM25_MATCH`
-Two-argument SQL function `BM25_MATCH(col, query_text)` returning the BM25 relevance score for a `TEXT` column. Arg 2 must be `TEXT`.
+Two-argument SQL function `BM25_MATCH(col, query_text)` returning a relevance score for a `TEXT` column. Arg 2 must be `TEXT`. Scalar evaluation calls `tokenize(text, true)` (stopwords stripped) and computes BM25 TF plus length normalization with `k1 = 1.2`, `b = 0.75`, and a fixed `avgdl = 20.0` (`BM25_AVGDL`), without corpus IDF.
+
+### `MATCH ... AGAINST`
+MySQL-style full-text syntax `MATCH(col) AGAINST(query [IN NATURAL LANGUAGE MODE | IN BOOLEAN MODE])` lowered by the parser (`dinkydb-sql`) to `BM25_MATCH(col, query)`.
 
 ### `HybridIndex`
 Unified hybrid search engine combining `VamanaIndex` and `Bm25Index` via Reciprocal Rank Fusion (`score = sum(1 / (rrf_k + rank))`, 1-based rank). Provides `new`, `with_config`, `with_components`, `insert_doc`, `insert_docs_parallel`, `insert_doc_values`, `delete_doc`, `search_vector`, `search_bm25`, `search_hybrid_rrf`, and `search_hybrid_rrf_with_k`. Validates and inserts into Vamana before BM25 so bad vectors cannot cause index divergence.
@@ -231,6 +235,8 @@ SQL DDL creating an incrementally maintained N-dimensional R-Tree spatial table 
 
 ## Compatibility Deltas and See Also
 
-- `VamanaIndex::search` always reranks by exact `f32` squared L2 distance; cosine and dot metrics are evaluated through `VEC_COSINE`, `VEC_DISTANCE_COSINE`, and `VEC_DOT` scalar functions.
+- `VamanaIndex::search` in `dinkydb-search` reranks by exact `f32` squared L2 distance. In `dinkydb-exec`, `VamanaIndexMeta` maintains dual `l2_index` (raw vectors) and `cosine_index` (L2-normalized vectors) graphs so `VEC_COSINE`, `VEC_DISTANCE_COSINE`, `VEC_L2`, and `VEC_L2_SQ` are all pushed down to Vamana (with `LIMIT k` on non-partial indexes); `VEC_DOT` is evaluated only as a scalar function and is not pushed down.
+- `Bm25Index::with_options` defaults to `skip_stopwords = false` in `dinkydb-search`, whereas `dinkydb-exec`'s `Bm25IndexMeta` runs with `skip_stopwords = true` to match scalar `BM25_MATCH` (which uses fixed `avgdl = 20.0` without corpus IDF).
+- `MATCH(col) AGAINST(query [IN NATURAL LANGUAGE MODE | IN BOOLEAN MODE])` lowers to `BM25_MATCH(col, query)`.
 - Compiled SIMD dispatch in `crates/dinkydb-search` uses the vendored workspace crate `dinkydb_hw`.
 - See also: [sql-ddl-dml.md](sql-ddl-dml.md), [sql-functions.md](sql-functions.md), [storage-engine.md](storage-engine.md), [README.md](../../README.md).

@@ -1,5 +1,5 @@
-@topic name=jsonb-shredding kind=HTAP feature=Built-in items=22
-#items[22/22]	item	syntax	scope	default	toml_key	summary
+@topic name=jsonb-shredding kind=HTAP feature=Built-in items=24
+#items[24/24]	item	syntax	scope	default	toml_key	summary
 ShreddedJsonColumn	ShreddedJsonColumn::from_json_docs(docs, config)	dinkydb_json	None	None	Columnar container holding auto-promoted typed subcolumns alongside a sparse variant overflow store.
 ShredConfig	pub struct ShredConfig { min_presence_ratio, max_depth, max_shredded_paths }	dinkydb_json	`0.10`, `64`, `512`	None	Controls auto-shredding promotion and parsing safety limits.
 ShredType	pub enum ShredType { Int, Float, Bool, Text }	dinkydb_json	None	None	Logical scalar type assigned to an auto-promoted subcolumn: `Int`, `Float`, `Bool`, or `Text`.
@@ -20,7 +20,9 @@ JSONB column type	CREATE TABLE t (payload JSONB);	SQL DDL (`dinkydb-sql`)	None	N
 JSON_EXTRACT	JSON_EXTRACT(doc, path)	SQL scalar (`dinkydb-exec`)	None	None	Two-argument SQL scalar function `JSON_EXTRACT(doc, path)` returning the extracted JSON value at `path`.
 JSON_UNQUOTE	JSON_UNQUOTE(json_val)	SQL scalar (`dinkydb-exec`)	None	None	One-argument SQL scalar function `JSON_UNQUOTE(json_val)` removing surrounding JSON quotes and unescaping string literals.
 JSON_CONTAINS	JSON_CONTAINS(doc, probe)	SQL scalar (`dinkydb-exec`)	None	None	Two-argument SQL scalar function `JSON_CONTAINS(doc, probe)` returning whether `doc` structurally contains `probe`.
-JSON_VALID	JSON_VALID(text)	SQL scalar (`dinkydb-exec`)	None	None	One-argument SQL scalar function `JSON_VALID(text)` returning true when `text` is syntactically valid RFC 8259 JSON.
+JSON_VALID	JSON_VALID(text)	SQL scalar (`dinkydb-exec`)	None	None	One-argument SQL scalar function `JSON_VALID(text)` returning true when `text` is syntactically valid RFC 8259 JSON (enforcing `MAX_DEPTH = 64` via `dinkydb-json-tape`).
+-> JSON get operator	doc -> '$.user'	SQL binary op (`JsonGet`)	None	None	SQL binary operator (`BinaryOp::JsonGet`) extracting the value at a JSON path as compact JSON text.
+->> JSON get text operator	doc ->> '$.user'	SQL binary op (`JsonGetText`)	None	None	SQL binary operator (`BinaryOp::JsonGetText`) extracting the value at a JSON path as an unquoted SQL scalar (matching `JSON_EXTRACT`).
 @> containment operator	doc @> '{"tier":"pro"}'	SQL binary op (`JsonContains`)	None	None	SQL binary operator (`BinaryOp::JsonContains`) checking whether the left JSON operand contains the right probe document.
 
 @example

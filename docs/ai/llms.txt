@@ -13,7 +13,7 @@
 ## Compact Machine-Readable Indexes
 
 - [docs/ai/topics.tsv](topics.tsv): All 16 topics (6 tab-separated columns).
-- [docs/ai/items.tsv](items.tsv): All 555 documented items with syntax, scope, default, TOML/CLI key, and summary (7 tab-separated columns).
+- [docs/ai/items.tsv](items.tsv): All 561 documented items with syntax, scope, default, TOML/CLI key, and summary (7 tab-separated columns).
 - [README.md](../../README.md): Project overview, architecture, and workspace crate map.
 - [COMPATIBILITY.md](../../COMPATIBILITY.md): Native format policy and milestone compatibility matrix.
 - [docs/reference/README.md](../reference/README.md): Full human-readable Layer-2 reference index.

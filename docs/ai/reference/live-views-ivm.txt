@@ -31,4 +31,4 @@ DROP LIVE VIEW IF EXISTS event_totals;
 
 @deltas
 - `crates/dinkydb-ivm/src/agg.rs` doc comment for `OrderedValue` omits `Decimal` from the rank list; in implementation (`rank_of`), `Decimal` shares rank `3` with `Float`.
-- SQL `CREATE LIVE VIEW` integrates single-table live views via `LiveViewEngine`; 2-table `LiveJoinView` is exposed through the Rust `dinkydb-ivm` API.
+- SQL `CREATE LIVE VIEW` compiles only single-table live views via `compile_live_view` (no joins, no `*` projection, column-to-literal `WHERE` predicates only, and no `HAVING`, `DISTINCT`, `GROUP_CONCAT`, or `TEMPORARY LIVE VIEW`). Two-table `LiveJoinView` is exposed through the Rust `dinkydb-ivm` API only.

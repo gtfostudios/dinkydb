@@ -102,6 +102,13 @@ Error enum returned by `dinkydb-ivm`: `ViewAlreadyExists`, `ViewNotFound`, `Inva
 ### `CREATE LIVE VIEW`
 SQL DDL registering an incrementally maintained Z-set view (`Statement::CreateView` with `live = true`). On database reopen, `dinkydb-exec` streams referenced base tables to re-seed live view state and routes reads through `[LiveView]`.
 
+`compile_live_view` enforces the following SQL constraints:
+- Single base table only (no joins, subqueries, or derived tables).
+- No `*` wildcard projection.
+- `WHERE` predicates must be column-to-literal comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`).
+- Each projection item must be a `GROUP BY` column or one of `COUNT(*|col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`, or `SUM(CASE WHEN col = lit THEN 1 ELSE 0 END)`.
+- `HAVING`, `DISTINCT`, `GROUP_CONCAT`, and `TEMPORARY LIVE VIEW` are rejected.
+
 ### `DROP LIVE VIEW`
 SQL DDL removing a registered live view (`Statement::DropView` with `live = true`).
 
@@ -123,5 +130,5 @@ SQL DDL removing a registered live view (`Statement::DropView` with `live = true
 ## Compatibility Deltas and See Also
 
 - `crates/dinkydb-ivm/src/agg.rs` doc comment for `OrderedValue` omits `Decimal` from the rank list; in implementation (`rank_of`), `Decimal` shares rank `3` with `Float`.
-- SQL `CREATE LIVE VIEW` integrates single-table live views via `LiveViewEngine`; 2-table `LiveJoinView` is exposed through the Rust `dinkydb-ivm` API.
+- SQL `CREATE LIVE VIEW` compiles only single-table live views via `compile_live_view` (no joins, no `*` projection, column-to-literal `WHERE` predicates only, and no `HAVING`, `DISTINCT`, `GROUP_CONCAT`, or `TEMPORARY LIVE VIEW`). Two-table `LiveJoinView` is exposed through the Rust `dinkydb-ivm` API only.
 - See also: [sql-ddl-dml.md](sql-ddl-dml.md), [sql-functions.md](sql-functions.md), [storage-engine.md](storage-engine.md), [README.md](../../README.md).
