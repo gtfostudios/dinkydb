@@ -263,6 +263,22 @@ impl PosixFileIo {
             .create(true)
             .truncate(false)
             .open(path)?;
+        // Advisory exclusive OS file lock prevents two read-write processes from silently
+        // corrupting the same `.dinky` file concurrently (`open_read_only` stays unlocked so
+        // live `dinky inspect` / snapshots keep working).
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(IoError::Os(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "database file '{}' is already locked by another writer",
+                        path.display()
+                    ),
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(IoError::Os(e)),
+        }
         Ok(Self { file, page_size })
     }
 

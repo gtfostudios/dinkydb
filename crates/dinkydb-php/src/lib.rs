@@ -56,7 +56,28 @@ struct WorkerState {
     interned_cols: HashMap<String, usize>,
 }
 
+/// Soft cap on simultaneously connected persistent sessions per PHP-FPM worker so
+/// `M workers * N databases` cannot exhaust server `max_connections`.
+const MAX_CONNECTED_SESSIONS_PER_WORKER: usize = 16;
+
 impl WorkerState {
+    fn enforce_connected_cap(&mut self, protect_idx: Option<usize>) {
+        let connected = self.sessions.iter().filter(|s| s.is_connected()).count();
+        if connected < MAX_CONNECTED_SESSIONS_PER_WORKER {
+            return;
+        }
+        // Disconnect the least-recently-used idle (non-tx) session; it transparently reconnects on next use.
+        if let Some((lru_idx, _)) = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| Some(*i) != protect_idx && s.is_connected())
+            .min_by_key(|(_, s)| s.last_tick())
+        {
+            let _ = self.sessions[lru_idx].disconnect_if_idle();
+        }
+    }
+
     fn get_or_connect(
         &mut self,
         endpoint: EndpointSpec,
@@ -68,9 +89,13 @@ impl WorkerState {
             initial_db: clean_db.clone(),
         };
         if let Some(&idx) = self.by_key.get(&key) {
+            if !self.sessions[idx].is_connected() {
+                self.enforce_connected_cap(Some(idx));
+            }
             self.sessions[idx].use_database(&clean_db)?;
             return Ok(idx);
         }
+        self.enforce_connected_cap(None);
         let session = WorkerSession::connect(endpoint, &clean_db, self.policy.clone())?;
         let idx = self.sessions.len();
         self.sessions.push(session);
@@ -786,7 +811,18 @@ unsafe extern "C" fn zif_client_use_database(ex: *mut zend_execute_data, return_
         ffi_guard(return_value, || {
             let h = this_client(ex)?;
             let db = arg_as_string(ex, 1, "database")?;
-            WORKER.with(|w| w.borrow_mut().sessions[h.session_idx].use_database(&db))?;
+            // Rebind this PHP Client object's `session_idx` to the target `(endpoint, db)` session
+            // rather than mutating a shared session in place (prevents cross-handle aliasing).
+            let new_idx = WORKER.with(|w| -> Result<usize, WireClientError> {
+                let mut state = w.borrow_mut();
+                let endpoint = state.sessions[h.session_idx].endpoint().clone();
+                state.get_or_connect(endpoint, &db)
+            })?;
+            let obj = (*ex).This.value.obj;
+            let w = CustomObject::<ClientHandle>::from_zend_obj(obj);
+            if let Some(ref mut inner) = w.inner {
+                inner.session_idx = new_idx;
+            }
             zval_set_null(return_value);
             Ok(())
         });

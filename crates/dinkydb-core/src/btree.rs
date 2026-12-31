@@ -663,9 +663,19 @@ pub struct BTree {
     pub(crate) u64_keyed: AtomicBool,
 }
 
+/// Hard cap on tracked keys inside `MementoFilter` so large `u64`-keyed tables cannot grow an
+/// unbounded filter outside `FrameBudget`.
+const MEMENTO_MAX_KEYS: usize = 200_000;
+
 enum InsertOutcome {
-    Done,
-    Split { sep_key: Vec<u8>, right_page: u64 },
+    Done {
+        inserted_new: bool,
+    },
+    Split {
+        sep_key: Vec<u8>,
+        right_page: u64,
+        inserted_new: bool,
+    },
 }
 
 type LeafScanPage = (u64, Vec<(Vec<u8>, LeafValue)>, bool);
@@ -1161,6 +1171,17 @@ impl BTree {
 
     /// Inserts or updates `(key, value)` in the swizzled node cache (persisted on `flush_dirty()`).
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<(), CoreError> {
+        let max_key = self
+            .max_payload_bytes()
+            .saturating_sub(LeafNode::BASE_HEADER_BYTES + INLINE_VALUE_THRESHOLD + 16)
+            .min(u16::MAX as usize);
+        if key.len() > max_key {
+            return Err(CoreError::Config(format!(
+                "B+Tree key length {} exceeds page maximum ({max_key} bytes)",
+                key.len()
+            )));
+        }
+
         let ep = self.next_epoch();
         let leaf_val = if value.len() > INLINE_VALUE_THRESHOLD {
             self.write_blob_chain(value, ep)?
@@ -1170,32 +1191,45 @@ impl BTree {
 
         let root_id = self.root_page();
         let outcome = self.insert_recursive(root_id, key, leaf_val, ep)?;
-        if let InsertOutcome::Split {
-            sep_key,
-            right_page,
-        } = outcome
-        {
-            let new_root_id = self.pool.alloc_page_id();
-            let inner = InnerNode::new(
-                ep,
-                vec![key_head(&sep_key)],
-                vec![sep_key],
-                vec![root_id, right_page],
-                true,
-                self.next_access_tick(),
-            );
-            self.insert_swizzled_batch(vec![(
-                new_root_id,
-                Arc::new(RwLock::new(CachedNode::Inner(inner))),
-            )]);
-            self.set_root_page(new_root_id);
-        }
+        let inserted_new = match outcome {
+            InsertOutcome::Done { inserted_new } => inserted_new,
+            InsertOutcome::Split {
+                sep_key,
+                right_page,
+                inserted_new,
+            } => {
+                let new_root_id = self.pool.alloc_page_id();
+                let inner = InnerNode::new(
+                    ep,
+                    vec![key_head(&sep_key)],
+                    vec![sep_key],
+                    vec![root_id, right_page],
+                    true,
+                    self.next_access_tick(),
+                );
+                self.insert_swizzled_batch(vec![(
+                    new_root_id,
+                    Arc::new(RwLock::new(CachedNode::Inner(inner))),
+                )]);
+                self.set_root_page(new_root_id);
+                inserted_new
+            }
+        };
 
         if key.len() == 8 && self.u64_keyed.load(Ordering::Relaxed) {
-            let k_u64 = u64::from_be_bytes(key.try_into().unwrap());
-            let mut mf_guard = self.memento.write().unwrap();
-            let mf = mf_guard.get_or_insert_with(|| MementoFilter::new(10, 16).unwrap());
-            mf.insert(k_u64);
+            // Only insert newly created keys so overwrites never inflate MementoFilter refcounts,
+            // and retire the filter once a table exceeds `MEMENTO_MAX_KEYS` to bound unbudgeted RAM.
+            if inserted_new {
+                let k_u64 = u64::from_be_bytes(key.try_into().unwrap());
+                let mut mf_guard = self.memento.write().unwrap();
+                let mf = mf_guard.get_or_insert_with(|| MementoFilter::new(10, 16).unwrap());
+                if mf.len() >= MEMENTO_MAX_KEYS {
+                    *mf_guard = None;
+                    self.u64_keyed.store(false, Ordering::Relaxed);
+                } else {
+                    mf.insert(k_u64);
+                }
+            }
         } else if key.len() != 8 {
             self.u64_keyed.store(false, Ordering::Relaxed);
         }
@@ -1345,6 +1379,58 @@ impl BTree {
             if hit_hi {
                 has_more = false;
                 break;
+            }
+            if stopped_early {
+                has_more = true;
+                break;
+            }
+            if out.len() >= limit {
+                has_more = next_pid != 0;
+                break;
+            }
+            cur_pid = next_pid;
+        }
+
+        let next_after = if has_more {
+            out.last().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        Ok((out, next_after))
+    }
+
+    /// Streams up to `limit` ordered `(key, val)` pairs from the full tree (unbounded upper key)
+    /// strictly greater than `after_key` when supplied, without polluting the swizzled cache.
+    pub fn scan_all_chunk(
+        &self,
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<KvPair>, Option<Vec<u8>>), CoreError> {
+        let limit = limit.max(1);
+        if self.root_page() == 0 {
+            return Ok((Vec::new(), None));
+        }
+
+        let mut cur_pid = match after_key {
+            Some(ak) => self.descend_to_leaf_pid_for_scan(ak)?,
+            None => self.leftmost_leaf_pid_for_scan()?,
+        };
+        let mut out = Vec::with_capacity(limit.min(1024));
+        let mut first = true;
+        let mut has_more = false;
+
+        while cur_pid != 0 {
+            let remaining = limit - out.len();
+            let (next_pid, chunk_vals, _hit_hi, stopped_early) = self.read_leaf_for_scan_chunk(
+                cur_pid,
+                None,
+                first.then_some(after_key).flatten(),
+                None,
+                remaining,
+            )?;
+            first = false;
+            for (k, vref) in chunk_vals {
+                out.push((k, self.materialize_value_owned_scan(vref)?));
             }
             if stopped_early {
                 has_more = true;
@@ -1630,10 +1716,11 @@ impl BTree {
 
         if let Some(child_pid) = child_opt {
             return match self.insert_recursive(child_pid, key, val, ep)? {
-                InsertOutcome::Done => Ok(InsertOutcome::Done),
+                InsertOutcome::Done { inserted_new } => Ok(InsertOutcome::Done { inserted_new }),
                 InsertOutcome::Split {
                     sep_key,
                     right_page,
+                    inserted_new,
                 } => {
                     let mut guard = node_arc.write().unwrap();
                     let CachedNode::Inner(inner) = &mut *guard else {
@@ -1650,7 +1737,7 @@ impl BTree {
                     self.touch_inner(inner);
 
                     if inner.encoded_size() <= self.max_payload_bytes() || inner.keys.len() < 3 {
-                        return Ok(InsertOutcome::Done);
+                        return Ok(InsertOutcome::Done { inserted_new });
                     }
 
                     // Split inner node, promoting middle separator up.
@@ -1679,6 +1766,7 @@ impl BTree {
                     Ok(InsertOutcome::Split {
                         sep_key: promoted,
                         right_page: right_pid,
+                        inserted_new,
                     })
                 }
             };
@@ -1695,13 +1783,14 @@ impl BTree {
                 .last()
                 .is_some_and(|last| key > last.key.as_slice());
 
-        match leaf.search(key) {
+        let inserted_new = match leaf.search(key) {
             Ok(idx) => {
                 let old_sz =
                     LeafNode::entry_encoded_size(&leaf.entries[idx].key, &leaf.entries[idx].val);
                 let new_sz = LeafNode::entry_encoded_size(key, &val);
                 leaf.entries[idx].val = val;
                 leaf.byte_size = leaf.byte_size.saturating_sub(old_sz) + new_sz;
+                false
             }
             Err(idx) => {
                 let new_sz = LeafNode::entry_encoded_size(key, &val);
@@ -1714,15 +1803,16 @@ impl BTree {
                     },
                 );
                 leaf.byte_size += new_sz;
+                true
             }
-        }
+        };
         leaf.epoch = ep;
         leaf.dirty = true;
         self.touch_leaf(leaf);
 
         if leaf.byte_size <= self.max_payload_bytes() || leaf.entries.len() < 2 {
             leaf.rebuild_hints();
-            return Ok(InsertOutcome::Done);
+            return Ok(InsertOutcome::Done { inserted_new });
         }
 
         // Rightmost-append split (90/10) doubles leaf fill density on monotonic inserts!
@@ -1757,6 +1847,7 @@ impl BTree {
         Ok(InsertOutcome::Split {
             sep_key,
             right_page: right_pid,
+            inserted_new,
         })
     }
 }

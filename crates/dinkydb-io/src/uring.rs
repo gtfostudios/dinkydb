@@ -534,6 +534,21 @@ impl IoUringFileIo {
             Err(e) => return Err(IoError::Os(e)),
         };
 
+        // 2b. Acquire advisory exclusive OS file lock so two RW processes cannot corrupt `.dinky`.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(IoError::Os(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "database file '{}' is already locked by another writer",
+                        path.display()
+                    ),
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(IoError::Os(e)),
+        }
+
         // 3. Register fixed file descriptor at index 0 to bypass kernel fd-table refcount on every SQE.
         let has_fixed_fd = ring.submitter().register_files(&[file.as_raw_fd()]).is_ok();
 

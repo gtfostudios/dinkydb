@@ -721,12 +721,48 @@ impl WorkerSession {
         }
     }
 
+    /// Closes the underlying transport if no transaction is active (freeing a server connection
+    /// slot while allowing transparent lazy reconnect on the next call). Returns `true` if closed.
+    pub fn disconnect_if_idle(&mut self) -> bool {
+        if self.in_tx || self.transport.is_none() {
+            return false;
+        }
+        self.drop_transport();
+        true
+    }
+
+    /// Returns the monotonic last-activity tick for LRU idle-connection management.
+    #[inline]
+    pub fn last_tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Returns `true` if a network/Unix transport is currently open.
+    #[inline]
+    pub fn is_connected(&self) -> bool {
+        self.transport.is_some()
+    }
+
+    /// Returns the endpoint spec used by this worker session.
+    #[inline]
+    pub fn endpoint(&self) -> &EndpointSpec {
+        &self.endpoint
+    }
+
     pub fn use_database(&mut self, database: &str) -> Result<(), WireClientError> {
         let clean_db = self.policy.validate_db_identifier(database)?;
         if clean_db == self.active_db && self.transport.is_some() {
             return Ok(());
         }
         self.ensure_connected()?;
+        if self.in_tx {
+            self.in_tx = false;
+            self.savepoint_depth = 0;
+            if self.send_raw_rpc(&Request::ResetSession).is_err() {
+                self.drop_transport();
+                self.ensure_connected()?;
+            }
+        }
         let req = Request::SelectDb {
             db_name: clean_db.clone(),
             auth_token: self.auth_token.clone(),
@@ -735,7 +771,8 @@ impl WorkerSession {
             Response::Ok => {
                 if self.active_db != clean_db {
                     self.active_db = clean_db;
-                    self.clear_plans();
+                    self.clear_plans(true);
+                    self.neg_filters.clear();
                 }
                 Ok(())
             }
@@ -750,16 +787,31 @@ impl WorkerSession {
 
     /// Compiles (or hits W-TinyLFU plan cache) and returns the cached `sql_hash` key.
     pub fn prepare_cached(&mut self, sql: &str) -> Result<u64, WireClientError> {
+        let (hash, _) = self.prepare_or_compile(sql)?;
+        Ok(hash)
+    }
+
+    /// Resolves a SQL query through the W-TinyLFU plan cache; when a one-hit scan query is
+    /// rejected from the cache, returns `Some((0, template))` so the caller executes it cleanly
+    /// via ad-hoc `QuerySql` without panicking or polluting hot plans.
+    fn prepare_or_compile(
+        &mut self,
+        sql: &str,
+    ) -> Result<(u64, Option<(u32, CompiledSqlTemplate)>), WireClientError> {
         self.check_query_guardrails(sql)?;
         let hash = simd_hash_bytes(sql.as_bytes());
         self.tick = self.tick.wrapping_add(1);
+        // Periodically age CMS counters so historical bursts cannot lock out new workloads.
+        if self.tick.is_multiple_of(4096) {
+            self.cms.clear();
+        }
         self.cms.add_u64(hash, 1);
 
         if let Some(entry) = self.plans.get_mut(&hash) {
             if entry.raw_sql == sql {
                 entry.last_tick = self.tick;
                 self.plan_hits = self.plan_hits.saturating_add(1);
-                return Ok(hash);
+                return Ok((hash, None));
             }
         }
 
@@ -784,14 +836,14 @@ impl WorkerSession {
             }
         }
 
-        self.admit_plan(CachedPlan {
+        let transient = self.admit_plan(CachedPlan {
             sql_hash: hash,
             raw_sql: sql.to_string(),
             template,
             stmt_id,
             last_tick: self.tick,
         });
-        Ok(hash)
+        Ok((hash, transient))
     }
 
     /// Executes a SQL query returning a columnar dictionary morsel (or write receipt for DML/DDL).
@@ -802,11 +854,14 @@ impl WorkerSession {
         named: &[(String, Value)],
     ) -> Result<MorselOutcome, WireClientError> {
         let t0 = Instant::now();
-        let hash = self.prepare_cached(sql)?;
+        let (hash, transient) = self.prepare_or_compile(sql)?;
         self.bump_request_counter()?;
 
-        let (stmt_id, norm_sql, bound) = {
-            let entry = self.plans.get(&hash).expect("plan just admitted");
+        let (stmt_id, norm_sql, bound) = if let Some((sid, tpl)) = transient {
+            let params = bind_template_params(&tpl.slots, positional, named)?;
+            (sid, tpl.normalized_sql, params)
+        } else {
+            let entry = self.plans.get(&hash).expect("plan admitted into cache");
             let params = bind_template_params(&entry.template.slots, positional, named)?;
             (entry.stmt_id, entry.template.normalized_sql.clone(), params)
         };
@@ -836,11 +891,14 @@ impl WorkerSession {
         named: &[(String, Value)],
     ) -> Result<Option<Value>, WireClientError> {
         let t0 = Instant::now();
-        let hash = self.prepare_cached(sql)?;
+        let (hash, transient) = self.prepare_or_compile(sql)?;
         self.bump_request_counter()?;
 
-        let (stmt_id, norm_sql, bound) = {
-            let entry = self.plans.get(&hash).expect("plan just admitted");
+        let (stmt_id, norm_sql, bound) = if let Some((sid, tpl)) = transient {
+            let params = bind_template_params(&tpl.slots, positional, named)?;
+            (sid, tpl.normalized_sql, params)
+        } else {
+            let entry = self.plans.get(&hash).expect("plan admitted into cache");
             let params = bind_template_params(&entry.template.slots, positional, named)?;
             (entry.stmt_id, entry.template.normalized_sql.clone(), params)
         };
@@ -1038,7 +1096,7 @@ impl WorkerSession {
         self.latency_hist.record((us.round() as u64).max(1));
     }
 
-    fn admit_plan(&mut self, candidate: CachedPlan) {
+    fn admit_plan(&mut self, candidate: CachedPlan) -> Option<(u32, CompiledSqlTemplate)> {
         let cap = self.policy.plan_cache_capacity;
         if self.plans.len() >= cap && !self.plans.contains_key(&candidate.sql_hash) {
             // Sample up to 8 entries and evict the lowest W-TinyLFU frequency victim (ties broken by LRU tick).
@@ -1057,27 +1115,38 @@ impl WorkerSession {
                         let _ = self.send_raw_rpc(&Request::CloseStmt { stmt_id: v_stmt });
                     }
                 } else {
-                    // Reject one-hit scan pollution! Keep existing hot plans warm, but store as stmt_id=0 transient?
-                    // Wait: if candidate already prepared `stmt_id != 0` on server, close it if rejected so server never leaks `PreparedStmt`!
+                    // Reject one-hit scan pollution without panicking: close server-side prepared
+                    // statement and hand back `(0, template)` for one-off ad-hoc `QuerySql`.
                     if candidate.stmt_id != 0 {
                         let _ = self.send_raw_rpc(&Request::CloseStmt {
                             stmt_id: candidate.stmt_id,
                         });
                     }
-                    return;
+                    return Some((0, candidate.template));
                 }
             }
         }
         self.plans.insert(candidate.sql_hash, candidate);
+        None
     }
 
-    fn clear_plans(&mut self) {
+    fn clear_plans(&mut self, close_remote: bool) {
+        if close_remote && self.transport.is_some() {
+            let stmt_ids: Vec<u32> = self
+                .plans
+                .values()
+                .filter_map(|p| (p.stmt_id != 0).then_some(p.stmt_id))
+                .collect();
+            for stmt_id in stmt_ids {
+                let _ = self.send_raw_rpc(&Request::CloseStmt { stmt_id });
+            }
+        }
         self.plans.clear();
     }
 
     fn drop_transport(&mut self) {
         self.transport = None;
-        self.clear_plans();
+        self.clear_plans(false);
     }
 
     fn ensure_connected(&mut self) -> Result<(), WireClientError> {
@@ -1398,7 +1467,8 @@ impl WorkerSession {
                     .to_ascii_lowercase();
                 if !db.is_empty() && db != self.active_db {
                     self.active_db = db;
-                    self.clear_plans();
+                    self.clear_plans(false);
+                    self.neg_filters.clear();
                 }
             }
         }

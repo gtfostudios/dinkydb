@@ -424,7 +424,21 @@ impl ServerShared {
             ));
         }
         let path = self.db_path_for(validated_lower)?;
-        self.databases.write().unwrap().remove(validated_lower);
+        {
+            let mut guard = self.databases.write().unwrap();
+            if let Some(entry) = guard.get(validated_lower) {
+                if Arc::strong_count(entry) > 1 {
+                    return Err(WireError::new(
+                        1008,
+                        "HY000",
+                        format!(
+                            "Can't drop database '{validated_lower}'; database is in use by another session"
+                        ),
+                    ));
+                }
+            }
+            guard.remove(validated_lower);
+        }
         let _ = fs::remove_file(&path);
         let mut wal_os = path.as_os_str().to_os_string();
         wal_os.push(".wal");
@@ -1013,13 +1027,24 @@ impl Session {
 
     fn switch_database(&mut self, shared: &ServerShared, raw_name: &str) -> Result<(), WireError> {
         let name = shared.validate_db_name(raw_name)?;
+        // Roll back any open transaction on the previous DB before detaching it so locks/snapshots
+        // are released cleanly, and discard previous-DB prepared statements so stale `stmt_id`s
+        // cannot leak or execute against the wrong database.
+        if self.in_tx {
+            if let Some(ref engine) = self.engine {
+                let _ = engine.execute_sql("ROLLBACK");
+            }
+            self.in_tx = false;
+        }
         let entry = shared.open_existing_db(&name)?;
         let engine = entry.db.query_engine();
         engine.set_allow_attach(false);
+        self.prepared_stmts.clear();
+        self.last_insert_id = 0;
+        self.affected_rows = 0;
         self.active_db = Some(name);
         self.db_entry = Some(entry);
         self.engine = Some(engine);
-        self.in_tx = false;
         Ok(())
     }
 
@@ -1073,11 +1098,13 @@ fn serve_connection<R: Read, W: Write>(
         return;
     }
 
-    // 2. Read `HandshakeResponse41` (seq = 1) and authenticate.
-    let (seq, hs_payload) = match read_packet_blocking(&mut reader, &shutdown) {
-        Ok(Some(pkt)) => pkt,
-        _ => return,
-    };
+    // 2. Read `HandshakeResponse41` (seq = 1) with tight pre-auth payload cap (64 KiB).
+    const MAX_PREAUTH_PACKET_BYTES: usize = 64 * 1024;
+    let (seq, hs_payload) =
+        match read_packet_blocking(&mut reader, &shutdown, MAX_PREAUTH_PACKET_BYTES) {
+            Ok(Some(pkt)) => pkt,
+            _ => return,
+        };
     let next_seq = seq.wrapping_add(1);
     let hs = match parse_handshake_response(&hs_payload) {
         Ok(h) => h,
@@ -1118,10 +1145,11 @@ fn serve_connection<R: Read, W: Write>(
 
     // 3. Main wire command dispatch loop.
     while !shutdown.load(Ordering::Acquire) {
-        let (pkt_seq, payload) = match read_packet_blocking(&mut reader, &shutdown) {
-            Ok(Some(pkt)) => pkt,
-            Ok(None) | Err(_) => break,
-        };
+        let (pkt_seq, payload) =
+            match read_packet_blocking(&mut reader, &shutdown, MAX_PACKET_PAYLOAD) {
+                Ok(Some(pkt)) => pkt,
+                Ok(None) | Err(_) => break,
+            };
         if payload.is_empty() {
             break;
         }
@@ -1502,6 +1530,12 @@ fn dispatch_authenticated_rpc(
             }
         }
         Request::PrepareSql { sql } => {
+            const MAX_PREPARED_STMTS_PER_SESSION: usize = 1024;
+            if session.prepared_stmts.len() >= MAX_PREPARED_STMTS_PER_SESSION {
+                return Err(format!(
+                    "[SQLSTATE:53200] Prepared statement limit ({MAX_PREPARED_STMTS_PER_SESSION}) exceeded for session"
+                ));
+            }
             let trimmed = strip_leading_sql_comments(&sql).trim();
             let normalized = normalize_wire_sql(trimmed);
             let num_params = count_sql_placeholders(&normalized);
@@ -1577,6 +1611,8 @@ fn dispatch_authenticated_rpc(
                 session.in_tx = false;
             }
             session.autocommit = true;
+            session.last_insert_id = 0;
+            session.affected_rows = 0;
             Ok(Response::Ok)
         }
         Request::CloseStmt { stmt_id } => {
@@ -2680,6 +2716,18 @@ fn handle_stmt_prepare<W: Write>(
         }
     }
 
+    const MAX_PREPARED_STMTS_PER_SESSION: usize = 1024;
+    if session.prepared_stmts.len() >= MAX_PREPARED_STMTS_PER_SESSION {
+        let err = WireError::new(
+            1461,
+            "42000",
+            format!(
+                "Can't create more than max_prepared_stmt_count statements ({MAX_PREPARED_STMTS_PER_SESSION})"
+            ),
+        );
+        return send_err_packet(writer, seq, &err);
+    }
+
     let stmt_id = session.next_stmt_id;
     session.next_stmt_id = session.next_stmt_id.wrapping_add(1).max(1);
     let num_cols = col_names.len();
@@ -3252,6 +3300,7 @@ fn decode_binary_param(ftype: u8, unsigned: bool, buf: &[u8]) -> Result<(Value, 
 fn read_packet_blocking<R: Read>(
     reader: &mut R,
     shutdown: &AtomicBool,
+    max_len: usize,
 ) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut header = [0u8; 4];
     loop {
@@ -3276,6 +3325,12 @@ fn read_packet_blocking<R: Read>(
     }
 
     let len = (header[0] as usize) | ((header[1] as usize) << 8) | ((header[2] as usize) << 16);
+    if len > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("wire packet length {len} exceeds limit {max_len}"),
+        ));
+    }
     let seq = header[3];
     let mut payload = vec![0u8; len];
     let mut filled = 0usize;

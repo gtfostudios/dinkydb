@@ -369,10 +369,10 @@ struct SavepointSnapshot {
     temp_rows: HashMap<String, BTreeMap<Vec<u8>, Vec<u8>>>,
     temp_seq_ids: HashMap<String, u64>,
     indexes: Arc<HashMap<String, IndexMeta>>,
-    vamana_indexes: Arc<HashMap<String, VamanaIndexMeta>>,
-    bm25_indexes: Arc<HashMap<String, Bm25IndexMeta>>,
+    vamana_indexes: Arc<HashMap<String, Arc<RwLock<VamanaIndexMeta>>>>,
+    bm25_indexes: Arc<HashMap<String, Arc<RwLock<Bm25IndexMeta>>>>,
     triggers: Arc<HashMap<String, TriggerMeta>>,
-    rtrees: Arc<HashMap<String, RTreeMeta>>,
+    rtrees: Arc<HashMap<String, Arc<RwLock<RTreeMeta>>>>,
     live_view_meta: Arc<HashMap<String, LiveViewMeta>>,
     next_trigger_seq: u64,
     mutated_shared_meta: bool,
@@ -391,10 +391,10 @@ struct ActiveTx {
     initial_temp_rows: HashMap<String, BTreeMap<Vec<u8>, Vec<u8>>>,
     initial_temp_seq_ids: HashMap<String, u64>,
     initial_indexes: Arc<HashMap<String, IndexMeta>>,
-    initial_vamana_indexes: Arc<HashMap<String, VamanaIndexMeta>>,
-    initial_bm25_indexes: Arc<HashMap<String, Bm25IndexMeta>>,
+    initial_vamana_indexes: Arc<HashMap<String, Arc<RwLock<VamanaIndexMeta>>>>,
+    initial_bm25_indexes: Arc<HashMap<String, Arc<RwLock<Bm25IndexMeta>>>>,
     initial_triggers: Arc<HashMap<String, TriggerMeta>>,
-    initial_rtrees: Arc<HashMap<String, RTreeMeta>>,
+    initial_rtrees: Arc<HashMap<String, Arc<RwLock<RTreeMeta>>>>,
     initial_live_view_meta: Arc<HashMap<String, LiveViewMeta>>,
     initial_trigger_seq: u64,
     mutated_shared_meta: bool,
@@ -411,11 +411,11 @@ struct SharedCatalogData {
     pax_segments: Arc<HashMap<String, Arc<PaxTableSegment>>>,
     table_stats: Arc<HashMap<String, TableStats>>,
     indexes: Arc<HashMap<String, IndexMeta>>,
-    vamana_indexes: Arc<HashMap<String, VamanaIndexMeta>>,
-    bm25_indexes: Arc<HashMap<String, Bm25IndexMeta>>,
+    vamana_indexes: Arc<HashMap<String, Arc<RwLock<VamanaIndexMeta>>>>,
+    bm25_indexes: Arc<HashMap<String, Arc<RwLock<Bm25IndexMeta>>>>,
     triggers: Arc<HashMap<String, TriggerMeta>>,
     next_trigger_seq: u64,
-    rtrees: Arc<HashMap<String, RTreeMeta>>,
+    rtrees: Arc<HashMap<String, Arc<RwLock<RTreeMeta>>>>,
     catalog_table_ready: bool,
 }
 
@@ -521,14 +521,14 @@ struct EngineState {
     pax_segments: Arc<HashMap<String, Arc<PaxTableSegment>>>,
     table_stats: Arc<HashMap<String, TableStats>>,
     indexes: Arc<HashMap<String, IndexMeta>>,
-    vamana_indexes: Arc<HashMap<String, VamanaIndexMeta>>,
-    bm25_indexes: Arc<HashMap<String, Bm25IndexMeta>>,
+    vamana_indexes: Arc<HashMap<String, Arc<RwLock<VamanaIndexMeta>>>>,
+    bm25_indexes: Arc<HashMap<String, Arc<RwLock<Bm25IndexMeta>>>>,
     triggers: Arc<HashMap<String, TriggerMeta>>,
     next_trigger_seq: u64,
     shared_catalog_seq: Arc<AtomicU64>,
     catalog_table_ready: bool,
     trigger_depth: usize,
-    rtrees: Arc<HashMap<String, RTreeMeta>>,
+    rtrees: Arc<HashMap<String, Arc<RwLock<RTreeMeta>>>>,
     shared_seq_ids: Arc<Mutex<HashMap<String, u64>>>,
     last_insert_id: u64,
     db_settings: HashMap<String, Value>,
@@ -690,8 +690,7 @@ fn recover_catalog_into_state(
 
     // 1. Scan all persisted catalog DDL entries under a brief read-only SI snapshot.
     let mut ro_tx = storage.begin(IsolationMode::Si);
-    let hi = vec![0xFFu8; 1024];
-    let entries = ro_tx.scan_range(CATALOG_TABLE, &[], &hi)?;
+    let entries = ro_tx.scan_all(CATALOG_TABLE)?;
     ro_tx.rollback();
 
     let mut tables_ddl: Vec<(i64, bool, String, String)> = Vec::new();
@@ -922,7 +921,7 @@ fn recover_catalog_into_state(
             if existing_tables.contains(&seed_table) {
                 if let Some(schema) = state.catalog.get_table(&seed_table).cloned() {
                     let mut ro_seed = storage.begin(IsolationMode::Si);
-                    if let Ok(kvs) = ro_seed.scan_range(&seed_table, &[], &hi) {
+                    if let Ok(kvs) = ro_seed.scan_all(&seed_table) {
                         decoded_rows.reserve(kvs.len());
                         for (pk_bytes, raw) in kvs {
                             if let Ok(mut row) = decode_row(&raw) {
@@ -933,12 +932,15 @@ fn recover_catalog_into_state(
                     }
                     ro_seed.rollback();
 
-                    if state.rtrees.contains_key(&seed_table) {
-                        if let Some(rm) = Arc::make_mut(&mut state.rtrees).get_mut(&seed_table) {
-                            for (_, row) in &decoded_rows {
-                                if let Ok((id, bbox)) = extract_rtree_entry(rm, &schema, row) {
-                                    rm.index.insert(id, bbox);
-                                }
+                    if let Some(rm_lock) = state.rtrees.get(&seed_table) {
+                        let mut rm = rm_lock.write().unwrap();
+                        let cols = RTreeCols {
+                            id_col: rm.id_col.clone(),
+                            dim_cols: rm.dim_cols.clone(),
+                        };
+                        for (_, row) in &decoded_rows {
+                            if let Ok((id, bbox)) = extract_rtree_entry(&cols, &schema, row) {
+                                rm.index.insert(id, bbox);
                             }
                         }
                     }
@@ -965,7 +967,8 @@ fn recover_catalog_into_state(
                             }
                             let _ = vm.upsert_row(pk, &row[ps.cidx]);
                         }
-                        Arc::make_mut(&mut state.vamana_indexes).insert(ps.idx_key.clone(), vm);
+                        Arc::make_mut(&mut state.vamana_indexes)
+                            .insert(ps.idx_key.clone(), Arc::new(RwLock::new(vm)));
                     }
                     IndexMethod::Bm25 => {
                         let mut bm = Bm25IndexMeta::new(ps.table_key.clone(), ps.cidx);
@@ -979,7 +982,8 @@ fn recover_catalog_into_state(
                             }
                             let _ = bm.upsert_row(pk, &row[ps.cidx]);
                         }
-                        Arc::make_mut(&mut state.bm25_indexes).insert(ps.idx_key.clone(), bm);
+                        Arc::make_mut(&mut state.bm25_indexes)
+                            .insert(ps.idx_key.clone(), Arc::new(RwLock::new(bm)));
                     }
                 }
             }
@@ -1042,7 +1046,7 @@ fn recover_catalog_into_state(
     // 7. Load persisted `ANALYZE` statistics strictly from `"_dinky_stats"` (`STATS_TABLE`).
     if existing_tables.contains(STATS_TABLE) {
         let mut ro_stats = storage.begin(IsolationMode::Si);
-        if let Ok(entries) = ro_stats.scan_range(STATS_TABLE, &[], &hi) {
+        if let Ok(entries) = ro_stats.scan_all(STATS_TABLE) {
             let stats_map = Arc::make_mut(&mut state.table_stats);
             for (k, v) in entries {
                 let Ok(key_str) = std::str::from_utf8(&k) else {
@@ -1347,8 +1351,7 @@ impl QueryEngine {
 
         // 1. Scan current snapshot to inspect any JSONB columns and build HLL stats.
         let mut tx = self.storage.begin(IsolationMode::Si);
-        let hi = vec![0xFFu8; 1024];
-        let kvs = tx.scan_range(&key, &[], &hi)?;
+        let kvs = tx.scan_all(&key)?;
         tx.rollback();
 
         let mut rows = Vec::with_capacity(kvs.len());
@@ -1619,9 +1622,8 @@ impl QueryEngine {
                 })?);
             let dst = StorageEngine::open(io, wal_io, cfg)?;
             let mut ro_tx = self.storage.begin(IsolationMode::Si);
-            let hi = vec![0xFFu8; 1024];
             for tbl in self.storage.table_names() {
-                let kvs = ro_tx.scan_range(&tbl, &[], &hi)?;
+                let kvs = ro_tx.scan_all(&tbl)?;
                 dst.create_table(&tbl)?;
                 if !kvs.is_empty() {
                     dst.bulk_insert_table(&tbl, kvs)?;
@@ -1674,8 +1676,7 @@ impl QueryEngine {
         let mut stale_keys: Vec<Vec<u8>> = Vec::new();
         if stats_exists {
             let mut ro = self.storage.begin(IsolationMode::Si);
-            let hi = vec![0xFFu8; 1024];
-            for (k, _) in ro.scan_range(STATS_TABLE, &[], &hi)? {
+            for (k, _) in ro.scan_all(STATS_TABLE)? {
                 if let Ok(ks) = std::str::from_utf8(&k) {
                     let matches_target = targets.iter().any(|t| {
                         let tk = t.name.to_ascii_lowercase();
@@ -2514,16 +2515,24 @@ impl QueryEngine {
                     }
                 }
                 for (ik, nm) in updated_indexes {
-                    if state.vamana_indexes.contains_key(&ik) {
-                        if let Some(vm) = Arc::make_mut(&mut state.vamana_indexes).get_mut(&ik) {
+                    mutate_shared_index(
+                        &mut state.vamana_indexes,
+                        state.active_tx.is_some(),
+                        &ik,
+                        |vm| {
                             vm.table = new_key.clone();
-                        }
-                    }
-                    if state.bm25_indexes.contains_key(&ik) {
-                        if let Some(bm) = Arc::make_mut(&mut state.bm25_indexes).get_mut(&ik) {
+                            Ok(())
+                        },
+                    )?;
+                    mutate_shared_index(
+                        &mut state.bm25_indexes,
+                        state.active_tx.is_some(),
+                        &ik,
+                        |bm| {
                             bm.table = new_key.clone();
-                        }
-                    }
+                            Ok(())
+                        },
+                    )?;
                     Arc::make_mut(&mut state.indexes).insert(ik, nm);
                 }
                 state.mark_or_publish_shared(&self.shared);
@@ -2959,7 +2968,8 @@ impl QueryEngine {
                     vm.upsert_row(pk_bytes, &row[cidx])?;
                 }
                 self.commit_catalog_and_ddl(state, &[], &[], &[(cat_key, cat_entry)], &[], &[])?;
-                Arc::make_mut(&mut state.vamana_indexes).insert(idx_key.clone(), vm);
+                Arc::make_mut(&mut state.vamana_indexes)
+                    .insert(idx_key.clone(), Arc::new(RwLock::new(vm)));
             }
             IndexMethod::Bm25 => {
                 let cidx = col_indices[0];
@@ -2968,7 +2978,8 @@ impl QueryEngine {
                     bm.upsert_row(pk_bytes, &row[cidx])?;
                 }
                 self.commit_catalog_and_ddl(state, &[], &[], &[(cat_key, cat_entry)], &[], &[])?;
-                Arc::make_mut(&mut state.bm25_indexes).insert(idx_key.clone(), bm);
+                Arc::make_mut(&mut state.bm25_indexes)
+                    .insert(idx_key.clone(), Arc::new(RwLock::new(bm)));
             }
         }
 
@@ -3254,7 +3265,13 @@ impl QueryEngine {
         let rtree_meta = if is_temp {
             None
         } else {
-            state.rtrees.get(&table_key).cloned()
+            state.rtrees.get(&table_key).map(|r| {
+                let g = r.read().unwrap();
+                RTreeCols {
+                    id_col: g.id_col.clone(),
+                    dim_cols: g.dim_cols.clone(),
+                }
+            })
         };
         let table_indexes: Vec<(String, IndexMeta)> = if is_temp {
             Vec::new()
@@ -3670,18 +3687,25 @@ impl QueryEngine {
             self.finalize_dml_write(state, auto_tx, &table, &table_key, ivm_inserts, ivm_deletes)?;
         }
         let mut mutated_in_mem_idx = false;
-        if !rtree_ops.is_empty() && state.rtrees.contains_key(&table_key) {
-            if let Some(rm) = Arc::make_mut(&mut state.rtrees).get_mut(&table_key) {
-                for (del_id, ins_entry) in rtree_ops {
-                    if let Some(id) = del_id {
-                        rm.index.delete(id);
+        if !rtree_ops.is_empty()
+            && mutate_shared_index(
+                &mut state.rtrees,
+                state.active_tx.is_some(),
+                &table_key,
+                |rm| {
+                    for (del_id, ins_entry) in rtree_ops {
+                        if let Some(id) = del_id {
+                            rm.index.delete(id);
+                        }
+                        if let Some((id, bbox)) = ins_entry {
+                            rm.index.insert(id, bbox);
+                        }
                     }
-                    if let Some((id, bbox)) = ins_entry {
-                        rm.index.insert(id, bbox);
-                    }
-                }
-                mutated_in_mem_idx = true;
-            }
+                    Ok(())
+                },
+            )?
+        {
+            mutated_in_mem_idx = true;
         }
         if apply_search_index_ops(state, &table_indexes, &row_schema, search_ops)? {
             mutated_in_mem_idx = true;
@@ -3807,7 +3831,13 @@ impl QueryEngine {
         let rtree_meta = if is_temp {
             None
         } else {
-            state.rtrees.get(&table_key).cloned()
+            state.rtrees.get(&table_key).map(|r| {
+                let g = r.read().unwrap();
+                RTreeCols {
+                    id_col: g.id_col.clone(),
+                    dim_cols: g.dim_cols.clone(),
+                }
+            })
         };
         let table_indexes: Vec<(String, IndexMeta)> = if is_temp {
             Vec::new()
@@ -4280,14 +4310,21 @@ impl QueryEngine {
             self.finalize_dml_write(state, auto_tx, &table, &table_key, ivm_inserts, ivm_deletes)?;
         }
         let mut mutated_in_mem_idx = false;
-        if !rtree_ops.is_empty() && state.rtrees.contains_key(&table_key) {
-            if let Some(rm) = Arc::make_mut(&mut state.rtrees).get_mut(&table_key) {
-                for (old_id, (new_id, new_bbox)) in rtree_ops {
-                    rm.index.delete(old_id);
-                    rm.index.insert(new_id, new_bbox);
-                }
-                mutated_in_mem_idx = true;
-            }
+        if !rtree_ops.is_empty()
+            && mutate_shared_index(
+                &mut state.rtrees,
+                state.active_tx.is_some(),
+                &table_key,
+                |rm| {
+                    for (old_id, (new_id, new_bbox)) in rtree_ops {
+                        rm.index.delete(old_id);
+                        rm.index.insert(new_id, new_bbox);
+                    }
+                    Ok(())
+                },
+            )?
+        {
+            mutated_in_mem_idx = true;
         }
         if apply_search_index_ops(state, &table_indexes, &row_schema, search_ops)? {
             mutated_in_mem_idx = true;
@@ -4373,7 +4410,13 @@ impl QueryEngine {
         let rtree_meta = if is_temp {
             None
         } else {
-            state.rtrees.get(&table_key).cloned()
+            state.rtrees.get(&table_key).map(|r| {
+                let g = r.read().unwrap();
+                RTreeCols {
+                    id_col: g.id_col.clone(),
+                    dim_cols: g.dim_cols.clone(),
+                }
+            })
         };
         let table_indexes: Vec<(String, IndexMeta)> = if is_temp {
             Vec::new()
@@ -4698,13 +4741,20 @@ impl QueryEngine {
             self.finalize_dml_write(state, auto_tx, &table, &table_key, Vec::new(), ivm_deletes)?;
         }
         let mut mutated_in_mem_idx = false;
-        if !rtree_del_ids.is_empty() && state.rtrees.contains_key(&table_key) {
-            if let Some(rm) = Arc::make_mut(&mut state.rtrees).get_mut(&table_key) {
-                for id in rtree_del_ids {
-                    rm.index.delete(id);
-                }
-                mutated_in_mem_idx = true;
-            }
+        if !rtree_del_ids.is_empty()
+            && mutate_shared_index(
+                &mut state.rtrees,
+                state.active_tx.is_some(),
+                &table_key,
+                |rm| {
+                    for id in rtree_del_ids {
+                        rm.index.delete(id);
+                    }
+                    Ok(())
+                },
+            )?
+        {
+            mutated_in_mem_idx = true;
         }
         if apply_search_index_ops(state, &table_indexes, &row_schema, search_ops)? {
             mutated_in_mem_idx = true;
@@ -5516,9 +5566,10 @@ impl QueryEngine {
                     .ok_or_else(|| ExecError::TableNotFound(table.clone()))?
                     .clone();
                 let matching_ids = {
-                    let rm = state.rtrees.get(&table_key).ok_or_else(|| {
+                    let rm_lock = state.rtrees.get(&table_key).ok_or_else(|| {
                         ExecError::Runtime(format!("R-Tree missing for '{table}'"))
                     })?;
+                    let rm = rm_lock.read().unwrap();
                     let query_bbox = BBox::new_query(query_min.clone(), query_max.clone())?;
                     rm.index.search_overlap(&query_bbox)
                 };
@@ -5747,9 +5798,10 @@ impl QueryEngine {
 
                 // 2. Query VamanaIndex directly (cosine graph for `vec_cosine`, L2 graph for `vec_l2`/`vec_l2_sq`).
                 let (total_live, expected_dim, null_pks) = {
-                    let vm = state.vamana_indexes.get(&idx_key).ok_or_else(|| {
+                    let vm_lock = state.vamana_indexes.get(&idx_key).ok_or_else(|| {
                         ExecError::Runtime(format!("Vamana index '{index_name}' missing"))
                     })?;
+                    let vm = vm_lock.read().unwrap();
                     let live = vm.l2_index.as_ref().map_or(0, VamanaIndex::len);
                     let nulls: Vec<Vec<u8>> = if *exclude_nulls {
                         Vec::new()
@@ -5782,7 +5834,7 @@ impl QueryEngine {
                 if total_live > 0 {
                     loop {
                         let candidate_pks: Vec<Vec<u8>> = {
-                            let vm = state.vamana_indexes.get(&idx_key).unwrap();
+                            let vm = state.vamana_indexes.get(&idx_key).unwrap().read().unwrap();
                             let graph = match metric {
                                 VectorMetric::Cosine | VectorMetric::CosineDistance => {
                                     vm.cosine_index.as_ref().unwrap()
@@ -6009,9 +6061,10 @@ impl QueryEngine {
 
                 // 2. Execute Block-Max WAND `Bm25Index::search_bm25` directly.
                 let (total_live, null_pks) = {
-                    let bm = state.bm25_indexes.get(&idx_key).ok_or_else(|| {
+                    let bm_lock = state.bm25_indexes.get(&idx_key).ok_or_else(|| {
                         ExecError::Runtime(format!("BM25 index '{index_name}' missing"))
                     })?;
+                    let bm = bm_lock.read().unwrap();
                     let nulls: Vec<Vec<u8>> = if *exclude_nulls {
                         Vec::new()
                     } else {
@@ -6035,7 +6088,7 @@ impl QueryEngine {
                 if total_live > 0 && !q_tokens.is_empty() {
                     loop {
                         let (candidate_pks, hit_count): (Vec<Vec<u8>>, usize) = {
-                            let bm = state.bm25_indexes.get(&idx_key).unwrap();
+                            let bm = state.bm25_indexes.get(&idx_key).unwrap().read().unwrap();
                             let hits = bm.index.search_bm25(q_str, cand_k);
                             let count = hits.len();
                             let pks = hits
@@ -7869,8 +7922,7 @@ impl QueryEngine {
             tx_scan_all(state, None, table_key)
         } else {
             let mut tx = self.storage.begin(IsolationMode::Si);
-            let hi = vec![0xFFu8; 1024];
-            let kvs = tx.scan_range(table_key, &[], &hi)?;
+            let kvs = tx.scan_all(table_key)?;
             tx.rollback();
             Ok(kvs)
         }
@@ -8481,8 +8533,33 @@ fn tx_scan_all(
     auto_tx: Option<&mut Transaction>,
     table_key: &str,
 ) -> Result<KvRows, ExecError> {
-    let hi = vec![0xFFu8; 1024];
-    tx_scan_range(state, auto_tx, table_key, &[], &hi)
+    if let Some(tx) = auto_tx {
+        return Ok(tx.scan_all(table_key)?);
+    }
+    let atx = state
+        .active_tx
+        .as_mut()
+        .ok_or_else(|| ExecError::TxState("expected active transaction".into()))?;
+    let mut base: BTreeMap<Vec<u8>, Vec<u8>> =
+        if atx.created_tables.iter().any(|t| t == table_key) {
+            BTreeMap::new()
+        } else {
+            let tx = atx.tx.as_mut().unwrap();
+            tx.scan_all(table_key)?.into_iter().collect()
+        };
+    for ((t, k), v_opt) in &atx.overlay {
+        if t == table_key {
+            match v_opt {
+                Some(v) => {
+                    base.insert(k.clone(), v.clone());
+                }
+                None => {
+                    base.remove(k);
+                }
+            }
+        }
+    }
+    Ok(base.into_iter().collect())
 }
 
 fn decode_and_project_scan_row(
@@ -8511,9 +8588,8 @@ fn tx_scan_all_chunk(
     limit: usize,
 ) -> Result<(KvRows, Option<Vec<u8>>), ExecError> {
     let limit = limit.max(1);
-    let hi = [0xFFu8; 1024];
     if let Some(tx) = auto_tx {
-        return Ok(tx.scan_range_chunk(table_key, &[], after_key, &hi, limit)?);
+        return Ok(tx.scan_all_chunk(table_key, after_key, limit)?);
     }
     let atx = state
         .active_tx
@@ -8527,27 +8603,16 @@ fn tx_scan_all_chunk(
             (Vec::new(), None)
         } else {
             let tx = atx.tx.as_mut().unwrap();
-            tx.scan_range_chunk(table_key, &[], cur_after.as_deref(), &hi, limit)?
+            tx.scan_all_chunk(table_key, cur_after.as_deref(), limit)?
         };
-        let upper_key: &[u8] = match next_base_after.as_deref() {
-            Some(last_base) => last_base,
-            None => &hi,
-        };
-        if let Some(ref ak) = cur_after {
-            if ak.as_slice() >= upper_key {
-                return Ok((Vec::new(), None));
-            }
-        }
-
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base.into_iter().collect();
         if !atx.overlay.is_empty() {
-            let start_key = cur_after.clone().unwrap_or_default();
-            for ((t, k), v_opt) in atx.overlay.range(
-                (table_key.to_string(), start_key)..=(table_key.to_string(), upper_key.to_vec()),
-            ) {
+            for ((t, k), v_opt) in &atx.overlay {
                 if t == table_key
-                    && k.as_slice() <= upper_key
                     && cur_after.as_deref().is_none_or(|ak| k.as_slice() > ak)
+                    && next_base_after
+                        .as_deref()
+                        .is_none_or(|upper| k.as_slice() <= upper)
                 {
                     match v_opt {
                         Some(v) => {
@@ -8679,7 +8744,7 @@ impl OptimizerCtxOwner {
         let rtree_tables = state
             .rtrees
             .iter()
-            .map(|(k, rm)| (k.clone(), rm.dim_cols.clone()))
+            .map(|(k, rm)| (k.clone(), rm.read().unwrap().dim_cols.clone()))
             .collect();
         let indexes = state
             .indexes
@@ -10372,13 +10437,45 @@ fn register_virtual_table_in_state(
     let dims = dim_cols.len();
     Arc::make_mut(&mut state.rtrees).insert(
         key,
-        RTreeMeta {
+        Arc::new(RwLock::new(RTreeMeta {
             id_col,
             dim_cols,
             index: RTreeIndex::new(dims),
-        },
+        })),
     );
     Ok(())
+}
+
+/// Mutates a shared in-memory index (`RTreeMeta`, `VamanaIndexMeta`, `Bm25IndexMeta`) without
+/// deep-cloning the entire index map on autocommit writes:
+/// - Outside an explicit transaction (`!in_tx`): mutates the shared `Arc<RwLock<T>>` in place
+///   (zero deep-clones, zero lost updates across concurrent sessions), returning `Ok(false)`.
+/// - Inside an explicit transaction (`in_tx`): clones only the single touched index into a
+///   session-local `Arc<RwLock<T>>` so `ROLLBACK` / `SAVEPOINT` restores cleanly, returning `Ok(true)`.
+fn mutate_shared_index<T: Clone>(
+    map: &mut Arc<HashMap<String, Arc<RwLock<T>>>>,
+    in_tx: bool,
+    key: &str,
+    f: impl FnOnce(&mut T) -> Result<(), ExecError>,
+) -> Result<bool, ExecError> {
+    if !map.contains_key(key) {
+        return Ok(false);
+    }
+    if !in_tx {
+        let lock = map.get(key).unwrap();
+        let mut guard = lock.write().unwrap();
+        f(&mut guard)?;
+        return Ok(false);
+    }
+    let cloned = {
+        let lock = map.get(key).unwrap();
+        let guard = lock.read().unwrap();
+        guard.clone()
+    };
+    let mut updated = cloned;
+    f(&mut updated)?;
+    Arc::make_mut(map).insert(key.to_string(), Arc::new(RwLock::new(updated)));
+    Ok(true)
 }
 
 fn validate_search_index_row(
@@ -10391,7 +10488,8 @@ fn validate_search_index_row(
         match idx.method {
             IndexMethod::BTree => {}
             IndexMethod::Vamana => {
-                if let Some(vm) = state.vamana_indexes.get(idx_key) {
+                if let Some(vm_lock) = state.vamana_indexes.get(idx_key) {
+                    let vm = vm_lock.read().unwrap();
                     vm.validate_value(&row[vm.col_idx])?;
                 }
             }
@@ -10525,57 +10623,58 @@ fn apply_search_index_ops(
         return Ok(false);
     }
     let mut touched = false;
+    let in_tx = state.active_tx.is_some();
     for (idx_key, idx) in table_indexes {
         match idx.method {
             IndexMethod::BTree => {}
             IndexMethod::Vamana => {
-                if state.vamana_indexes.contains_key(idx_key) {
-                    if let Some(vm) = Arc::make_mut(&mut state.vamana_indexes).get_mut(idx_key) {
-                        for op in &ops {
-                            match op {
-                                SearchIndexOp::Delete(pk) => vm.delete_pk(pk),
-                                SearchIndexOp::Upsert(pk, row) => {
-                                    let eligible = match &idx.where_clause {
-                                        Some(pred) => {
-                                            eval_predicate_row(pred, row_schema, row, &[], None)?
-                                        }
-                                        None => true,
-                                    };
-                                    if eligible {
-                                        vm.upsert_row(pk, &row[vm.col_idx])?;
-                                    } else {
-                                        vm.delete_pk(pk);
+                if mutate_shared_index(&mut state.vamana_indexes, in_tx, idx_key, |vm| {
+                    for op in &ops {
+                        match op {
+                            SearchIndexOp::Delete(pk) => vm.delete_pk(pk),
+                            SearchIndexOp::Upsert(pk, row) => {
+                                let eligible = match &idx.where_clause {
+                                    Some(pred) => {
+                                        eval_predicate_row(pred, row_schema, row, &[], None)?
                                     }
+                                    None => true,
+                                };
+                                if eligible {
+                                    vm.upsert_row(pk, &row[vm.col_idx])?;
+                                } else {
+                                    vm.delete_pk(pk);
                                 }
                             }
                         }
-                        touched = true;
                     }
+                    Ok(())
+                })? {
+                    touched = true;
                 }
             }
             IndexMethod::Bm25 => {
-                if state.bm25_indexes.contains_key(idx_key) {
-                    if let Some(bm) = Arc::make_mut(&mut state.bm25_indexes).get_mut(idx_key) {
-                        for op in &ops {
-                            match op {
-                                SearchIndexOp::Delete(pk) => bm.delete_pk(pk),
-                                SearchIndexOp::Upsert(pk, row) => {
-                                    let eligible = match &idx.where_clause {
-                                        Some(pred) => {
-                                            eval_predicate_row(pred, row_schema, row, &[], None)?
-                                        }
-                                        None => true,
-                                    };
-                                    if eligible {
-                                        bm.upsert_row(pk, &row[bm.col_idx])?;
-                                    } else {
-                                        bm.delete_pk(pk);
+                if mutate_shared_index(&mut state.bm25_indexes, in_tx, idx_key, |bm| {
+                    for op in &ops {
+                        match op {
+                            SearchIndexOp::Delete(pk) => bm.delete_pk(pk),
+                            SearchIndexOp::Upsert(pk, row) => {
+                                let eligible = match &idx.where_clause {
+                                    Some(pred) => {
+                                        eval_predicate_row(pred, row_schema, row, &[], None)?
                                     }
+                                    None => true,
+                                };
+                                if eligible {
+                                    bm.upsert_row(pk, &row[bm.col_idx])?;
+                                } else {
+                                    bm.delete_pk(pk);
                                 }
                             }
                         }
-                        touched = true;
                     }
+                    Ok(())
+                })? {
+                    touched = true;
                 }
             }
         }
@@ -10767,8 +10866,13 @@ fn validate_all_columns(table: &TableSchema, row: &[Value]) -> Result<(), ExecEr
     Ok(())
 }
 
+struct RTreeCols {
+    id_col: String,
+    dim_cols: Vec<(String, String)>,
+}
+
 fn extract_rtree_entry(
-    rtree: &RTreeMeta,
+    rtree: &RTreeCols,
     table: &TableSchema,
     row: &[Value],
 ) -> Result<(i64, BBox), ExecError> {

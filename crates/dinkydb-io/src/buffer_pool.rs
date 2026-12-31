@@ -688,19 +688,58 @@ impl BufferPool {
             if slot.hot.swap(false, Ordering::AcqRel) {
                 continue;
             }
-            // Victim chosen: flush if dirty before unmapping.
+            // Victim chosen: flush if dirty before unmapping, validating under `slot.olc` so a
+            // concurrent `put_page()` updating this resident slot can never have its dirty write lost.
             let old_pid = ev.owners[idx];
-            if slot.dirty.load(Ordering::Acquire) {
-                let snapshot = slot.data.read().unwrap().clone();
-                if let Some(victim) = snapshot {
-                    self.write_frame_to_disk(&victim)?;
-                    slot.dirty.store(false, Ordering::Release);
+            loop {
+                let flushed_snapshot = if slot.dirty.load(Ordering::Acquire) {
+                    let snapshot = slot.data.read().unwrap().clone();
+                    if let Some(victim) = snapshot {
+                        self.write_frame_to_disk(&victim)?;
+                        Some(victim)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                // Acquire `slot.olc` to atomically verify no newer write landed during disk I/O
+                // and unmap the slot before returning it to the caller.
+                let mut unmapped = false;
+                loop {
+                    if let Some(lv) = slot.olc.try_write_lock() {
+                        let mut data_guard = slot.data.write().unwrap();
+                        let still_same = match (&*data_guard, &flushed_snapshot) {
+                            (Some(cur), Some(flushed)) => {
+                                cur.page_id == flushed.page_id
+                                    && cur.epoch == flushed.epoch
+                                    && Arc::ptr_eq(&cur.payload, &flushed.payload)
+                            }
+                            (_, None) => !slot.dirty.load(Ordering::Acquire),
+                            (None, Some(_)) => true,
+                        };
+                        if still_same {
+                            slot.dirty.store(false, Ordering::Release);
+                            *data_guard = None;
+                            if let Some(pid) = old_pid {
+                                self.page_table.write().unwrap().remove(&pid);
+                            }
+                            ev.owners[idx] = None;
+                            slot.olc.write_unlock(lv);
+                            unmapped = true;
+                        } else {
+                            // A concurrent `put_page()` raced while flushing; loop and flush newest version.
+                            slot.olc.write_unlock(lv);
+                        }
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if unmapped {
+                    break;
                 }
             }
-            if let Some(pid) = old_pid {
-                self.page_table.write().unwrap().remove(&pid);
-            }
-            ev.owners[idx] = None;
             self.evictions.fetch_add(1, Ordering::Relaxed);
             return Ok(idx);
         }
@@ -742,8 +781,25 @@ impl BufferPool {
                 .map(|((_, pd), raw)| (pd.page_id, raw.as_slice()))
                 .collect();
             self.io.write_pages_batch(&batch)?;
-            for (idx, _) in chunk {
-                self.frames[*idx].dirty.store(false, Ordering::Release);
+            for (idx, flushed_pd) in chunk {
+                let slot = &self.frames[*idx];
+                // Only clear `dirty` under `slot.olc` if the resident frame still matches the exact
+                // payload we wrote; concurrent `put_page()` updates keep `dirty == true`.
+                loop {
+                    if let Some(lv) = slot.olc.try_write_lock() {
+                        let unchanged = slot.data.read().unwrap().as_ref().is_some_and(|cur| {
+                            cur.page_id == flushed_pd.page_id
+                                && cur.epoch == flushed_pd.epoch
+                                && Arc::ptr_eq(&cur.payload, &flushed_pd.payload)
+                        });
+                        if unchanged {
+                            slot.dirty.store(false, Ordering::Release);
+                        }
+                        slot.olc.write_unlock(lv);
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
             }
             self.flushes
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -761,13 +817,23 @@ impl BufferPool {
         let mut pt = self.page_table.write().unwrap();
         let mut released = 0usize;
         for (idx, slot) in self.frames.iter().enumerate() {
-            if !slot.dirty.load(Ordering::Acquire) {
-                if let Some(pid) = ev.owners[idx].take() {
-                    pt.remove(&pid);
-                    *slot.data.write().unwrap() = None;
-                    ev.free_slots.push(idx);
-                    released += 1;
+            if ev.owners[idx].is_none() || slot.dirty.load(Ordering::Acquire) {
+                continue;
+            }
+            loop {
+                if let Some(lv) = slot.olc.try_write_lock() {
+                    if !slot.dirty.load(Ordering::Acquire) {
+                        if let Some(pid) = ev.owners[idx].take() {
+                            pt.remove(&pid);
+                            *slot.data.write().unwrap() = None;
+                            ev.free_slots.push(idx);
+                            released += 1;
+                        }
+                    }
+                    slot.olc.write_unlock(lv);
+                    break;
                 }
+                std::hint::spin_loop();
             }
         }
         self.budget.release_frame_permits(released);

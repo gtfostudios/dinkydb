@@ -127,8 +127,8 @@ struct UndoVersion {
 struct VersionSlot {
     latest_ts: u64,
     latest: Option<Vec<u8>>,
-    /// Sorted descending by `commit_ts` (most recent historical image first).
-    undo: Vec<UndoVersion>,
+    /// Sorted descending by `commit_ts` (most recent historical image first; `VecDeque` gives O(1) push_front).
+    undo: VecDeque<UndoVersion>,
 }
 
 impl VersionSlot {
@@ -136,7 +136,7 @@ impl VersionSlot {
         Self {
             latest_ts: commit_ts,
             latest: value,
-            undo: Vec::new(),
+            undo: VecDeque::new(),
         }
     }
 
@@ -154,7 +154,7 @@ impl VersionSlot {
         self.latest = new_val;
         // Retain previous image only if some active reader may need a snapshot older than `commit_ts`.
         if min_active_snap < commit_ts {
-            self.undo.insert(0, prev);
+            self.undo.push_front(prev);
             // Prune undo entries strictly older than the first version visible to `min_active_snap`.
             if let Some(pos) = self
                 .undo
@@ -240,6 +240,24 @@ impl TableState {
         }
         Ok(merge_sorted_kv_ops(base, ov_ops))
     }
+
+    fn scan_all_at(&self, snapshot_ts: u64) -> Result<Vec<KvPair>, CoreError> {
+        let ov_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
+            let ov = self.overlay.read().unwrap();
+            if ov.is_empty() {
+                Vec::new()
+            } else {
+                ov.iter()
+                    .filter_map(|(k, slot)| slot.read_at(snapshot_ts).map(|v| (k.clone(), v)))
+                    .collect()
+            }
+        };
+        let base = self.btree.scan_all()?;
+        if ov_ops.is_empty() {
+            return Ok(base);
+        }
+        Ok(merge_sorted_kv_ops(base, ov_ops))
+    }
 }
 
 /// Linear `O(N + M)` 2-way sorted merge of sorted `base` pairs with sorted `(key, Option<val>)`
@@ -306,6 +324,8 @@ struct CommitCoordinator {
     next_commit_ts: u64,
     /// Pending commits that completed WAL out of timestamp order, waiting to advance `visible_ts`.
     pending_publish: BTreeMap<u64, Vec<WalOp>>,
+    /// True while `vacuum()` holds exclusive structural ownership (blocks new `begin()` calls).
+    vacuum_active: bool,
 }
 
 impl CommitCoordinator {
@@ -317,6 +337,7 @@ impl CommitCoordinator {
             visible_ts: initial_ts,
             next_commit_ts: initial_ts + 1,
             pending_publish: BTreeMap::new(),
+            vacuum_active: false,
         }
     }
 
@@ -631,6 +652,9 @@ impl StorageEngine {
     /// Starts a new MVCC transaction pinned to the latest durable committed snapshot.
     pub fn begin(self: &Arc<Self>, isolation: IsolationMode) -> Transaction {
         let mut coord = self.coordinator.lock().unwrap();
+        while coord.vacuum_active {
+            coord = self.publish_cv.wait(coord).unwrap();
+        }
         let snap = coord.visible_ts;
         *coord.active_snapshots.entry(snap).or_insert(0) += 1;
         drop(coord);
@@ -717,6 +741,9 @@ impl StorageEngine {
             return Ok(0);
         }
 
+        // Serialize against checkpoints/vacuums so B+Tree roots, catalog, and superblock never race.
+        let _ckpt_guard = self.checkpoint_lock.lock().unwrap();
+
         // 1. Ensure target table exists.
         let tbl = {
             if let Some(existing) = self.tables.read().unwrap().get(table).cloned() {
@@ -739,12 +766,22 @@ impl StorageEngine {
             kvs.sort_by(|a, b| a.0.cmp(&b.0));
         }
 
-        // 3. Flush any pending MVCC overlay mutations on `table` first so they cannot shadow bulk data.
+        // 3. Wait for any in-flight commits to publish so `visible_ts` remains strictly contiguous
+        //    with `pending_publish` (otherwise a concurrent tx could be skipped and permanently block
+        //    WAL truncation).
         let (safe_ts, min_snap) = {
             let mut coord = self.coordinator.lock().unwrap();
+            while !coord.in_flight_keys.is_empty() || !coord.pending_publish.is_empty() {
+                let (next_coord, _) = self
+                    .publish_cv
+                    .wait_timeout(coord, std::time::Duration::from_millis(5))
+                    .unwrap();
+                coord = next_coord;
+            }
             let ts = coord.next_commit_ts;
             coord.next_commit_ts += 1;
-            coord.visible_ts = coord.visible_ts.max(ts);
+            coord.visible_ts = ts;
+            self.publish_cv.notify_all();
             (coord.visible_ts, coord.min_active_snapshot())
         };
         let pending_overlay: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
@@ -806,6 +843,10 @@ impl StorageEngine {
     /// truncates the WAL cleanly.
     pub fn checkpoint(&self) -> Result<usize, CoreError> {
         let _ckpt_guard = self.checkpoint_lock.lock().unwrap();
+        self.checkpoint_locked()
+    }
+
+    fn checkpoint_locked(&self) -> Result<usize, CoreError> {
         let (safe_ts, min_snap) = {
             let coord = self.coordinator.lock().unwrap();
             (coord.visible_ts, coord.min_active_snapshot())
@@ -917,23 +958,38 @@ impl StorageEngine {
     /// Returns `(bytes_before, bytes_after)`. Fails with [`CoreError::Busy`] if any MVCC snapshot
     /// is currently open.
     pub fn vacuum(&self) -> Result<(u64, u64), CoreError> {
-        // 1. Refuse vacuum while active snapshots may reference existing B+Tree pages.
+        // Hold `checkpoint_lock` and set `vacuum_active` under `coordinator` so no concurrent
+        // transactions, commits, or checkpoints can race with the two-phase rewrite and WAL reset.
+        let _ckpt_guard = self.checkpoint_lock.lock().unwrap();
         {
-            let coord = self.coordinator.lock().unwrap();
-            if !coord.active_snapshots.is_empty() {
+            let mut coord = self.coordinator.lock().unwrap();
+            if !coord.active_snapshots.is_empty()
+                || !coord.in_flight_keys.is_empty()
+                || !coord.pending_publish.is_empty()
+            {
                 return Err(CoreError::Busy(
-                    "VACUUM cannot run while MVCC snapshots are active".into(),
+                    "VACUUM cannot run while MVCC snapshots or commits are active".into(),
                 ));
             }
+            coord.vacuum_active = true;
         }
+        struct VacuumReset<'a>(&'a StorageEngine);
+        impl Drop for VacuumReset<'_> {
+            fn drop(&mut self) {
+                let mut coord = self.0.coordinator.lock().unwrap();
+                coord.vacuum_active = false;
+                self.0.publish_cv.notify_all();
+            }
+        }
+        let _vacuum_guard = VacuumReset(self);
 
         // 2. Flush committed overlays and truncate WAL before snapshotting live B+Trees.
-        self.checkpoint()?;
+        self.checkpoint_locked()?;
         let before_bytes = self.io.file_len()?;
         let old_next_page = self.pool.next_page_id();
         let safe_ts = self.coordinator.lock().unwrap().visible_ts;
 
-        // 3. Snapshot all live sorted rows deterministically by table name.
+        // 3. Snapshot all live sorted rows deterministically by table name (unbounded upper key).
         let mut table_entries: Vec<(String, Arc<TableState>)> = self
             .tables
             .read()
@@ -943,12 +999,11 @@ impl StorageEngine {
             .collect();
         table_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let hi = vec![0xFFu8; 1024];
         type TableSnapshot = (String, Vec<(Vec<u8>, Vec<u8>)>);
         let mut snapshot: Vec<TableSnapshot> = Vec::with_capacity(table_entries.len());
         let mut total_kv_bytes = 0usize;
         for (name, tbl) in &table_entries {
-            let kvs = tbl.btree.scan_range(&[], &hi)?;
+            let kvs = tbl.btree.scan_all()?;
             for (k, v) in &kvs {
                 total_kv_bytes = total_kv_bytes.saturating_add(k.len() + v.len() + 16);
             }
@@ -1263,6 +1318,126 @@ impl Transaction {
             return Ok(base);
         }
         Ok(merge_sorted_kv_ops(base, tx_ops))
+    }
+
+    /// Scans all keys in `table` (with no artificial upper-key byte cap) at this transaction's snapshot.
+    pub fn scan_all(&mut self, table: &str) -> Result<Vec<KvPair>, TxError> {
+        if self.finalized {
+            return Err(TxError::AlreadyFinalized);
+        }
+        if self.isolation == IsolationMode::Ssi {
+            self.read_ranges
+                .push((table.to_string(), Vec::new(), vec![0xFFu8; 1024]));
+        }
+        let tbl = self
+            .engine
+            .tables
+            .read()
+            .unwrap()
+            .get(table)
+            .cloned()
+            .ok_or_else(|| TxError::TableNotFound(table.to_string()))?;
+
+        let base = tbl.scan_all_at(self.snapshot_ts)?;
+        if self.write_set.is_empty() {
+            return Ok(base);
+        }
+        let tx_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
+            .write_set
+            .iter()
+            .filter(|((t, _), _)| t == table)
+            .map(|((_, k), v_opt)| (k.clone(), v_opt.clone()))
+            .collect();
+        if tx_ops.is_empty() {
+            return Ok(base);
+        }
+        Ok(merge_sorted_kv_ops(base, tx_ops))
+    }
+
+    /// Streams up to `limit` ordered `(key, val)` pairs from the entire table (unbounded upper key)
+    /// strictly greater than `after_key` when supplied.
+    pub fn scan_all_chunk(
+        &mut self,
+        table: &str,
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<KvPair>, Option<Vec<u8>>), TxError> {
+        if self.finalized {
+            return Err(TxError::AlreadyFinalized);
+        }
+        let limit = limit.max(1);
+        if after_key.is_none() && self.isolation == IsolationMode::Ssi {
+            self.read_ranges
+                .push((table.to_string(), Vec::new(), vec![0xFFu8; 1024]));
+        }
+        let tbl = self
+            .engine
+            .tables
+            .read()
+            .unwrap()
+            .get(table)
+            .cloned()
+            .ok_or_else(|| TxError::TableNotFound(table.to_string()))?;
+
+        let mut cur_after: Option<Vec<u8>> = after_key.map(|k| k.to_vec());
+        loop {
+            let (base, next_base_after) = tbl.btree.scan_all_chunk(cur_after.as_deref(), limit)?;
+            let ov_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
+                let ov = tbl.overlay.read().unwrap();
+                if ov.is_empty() {
+                    Vec::new()
+                } else {
+                    let lb = match cur_after.as_deref() {
+                        Some(ak) => Bound::Excluded(ak),
+                        None => Bound::Unbounded,
+                    };
+                    let ub = match next_base_after.as_deref() {
+                        Some(u) => Bound::Included(u),
+                        None => Bound::Unbounded,
+                    };
+                    ov.range::<[u8], _>((lb, ub))
+                        .filter_map(|(k, slot)| {
+                            slot.read_at(self.snapshot_ts).map(|v| (k.clone(), v))
+                        })
+                        .collect()
+                }
+            };
+            let mut merged = if ov_ops.is_empty() {
+                base
+            } else {
+                merge_sorted_kv_ops(base, ov_ops)
+            };
+
+            if !self.write_set.is_empty() {
+                let tx_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
+                    .write_set
+                    .iter()
+                    .filter(|((t, k), _)| {
+                        t == table
+                            && cur_after.as_deref().is_none_or(|ak| k.as_slice() > ak)
+                            && next_base_after.as_deref().is_none_or(|u| k.as_slice() <= u)
+                    })
+                    .map(|((_, k), v_opt)| (k.clone(), v_opt.clone()))
+                    .collect();
+                if !tx_ops.is_empty() {
+                    merged = merge_sorted_kv_ops(merged, tx_ops);
+                }
+            }
+
+            if merged.len() > limit {
+                merged.truncate(limit);
+                let resume = merged.last().map(|(k, _)| k.clone());
+                return Ok((merged, resume));
+            }
+            if merged.is_empty() {
+                if let Some(next_ak) = next_base_after {
+                    cur_after = Some(next_ak);
+                    continue;
+                }
+                return Ok((Vec::new(), None));
+            }
+            return Ok((merged, next_base_after));
+        }
     }
 
     /// Streams up to `limit` ordered `(key, val)` pairs from `[lo, hi]` (when `after_key` is `None`)

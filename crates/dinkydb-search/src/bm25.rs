@@ -446,10 +446,6 @@ impl Bm25Index {
             if posting_tf_norm > list.list_max_tf_norm {
                 list.list_max_tf_norm = posting_tf_norm;
             }
-            let term_idf = idf(self.doc_count, list.df);
-            for blk in &mut list.blocks {
-                blk.block_max_bm25_score = term_idf * blk.block_max_tf_norm;
-            }
         }
 
         self.doc_terms.insert(doc_id, unique_terms);

@@ -941,10 +941,17 @@ impl ShapeTemplate {
                 u2: 0,
             };
 
+            // Hard cap on permanent `libc::malloc` interned column strings so dynamic/aliased SQL
+            // queries never leak worker memory monotonically across requests.
+            const MAX_INTERNED_COLS: usize = 8192;
             for col in columns {
                 let zkey = if let Some(&ptr_usize) = intern_cache.get(col) {
                     ptr_usize as *mut zend_string
                 } else {
+                    if intern_cache.len() >= MAX_INTERNED_COLS {
+                        zend_array_destroy(proto);
+                        return None;
+                    }
                     let s = zstr_alloc_permanent_interned(col.as_bytes());
                     intern_cache.insert(col.clone(), s as usize);
                     s

@@ -636,6 +636,12 @@ impl PaxTableSegment {
         }
 
         let payload = encode_segment(self);
+        if payload.len() > MAX_SEGMENT_BYTES {
+            return Err(PaxError::InvalidFormat(format!(
+                "PAX segment ({} bytes) exceeds maximum byte limit ({MAX_SEGMENT_BYTES})",
+                payload.len()
+            )));
+        }
         let chunks: Vec<&[u8]> = payload.chunks(usable).collect();
         let page_ids: Vec<u64> = (0..chunks.len()).map(|_| pool.alloc_page_id()).collect();
 
@@ -664,7 +670,7 @@ impl PaxTableSegment {
                     "invalid or cyclic PAX page chain".into(),
                 ));
             }
-            let pd = pool.fetch_page(current)?;
+            let pd = pool.fetch_page_unpinned(current)?;
             if pd.kind != PageKind::PaxColumnar {
                 return Err(PaxError::InvalidFormat(format!(
                     "page {current} has kind {:?}, expected PaxColumnar",
@@ -716,8 +722,7 @@ pub fn compact_table_to_pax(
     schema: Vec<ColumnSchema>,
 ) -> Result<PaxTableSegment, PaxError> {
     let mut tx = engine.begin(IsolationMode::Si);
-    let hi_key = vec![0xFFu8; 1024];
-    let kvs = tx.scan_range(table, &[], &hi_key)?;
+    let kvs = tx.scan_all(table)?;
     tx.rollback();
 
     let mut rows = Vec::with_capacity(kvs.len());
