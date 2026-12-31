@@ -3,7 +3,7 @@ name = "dinky-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CLI for dinkydb (init, inspect, exec, backup, dump, restore, check, admin, kms, vacuum, wal, diff, top, bench, convert, serve, kb)"
+description = "CLI for dinkydb (init, inspect, exec, backup, dump, restore, check, admin, kms, vacuum, wal, diff, top, bench, convert, serve, kb, docs, mcp)"
 
 [[bin]]
 name = "dinky"
@@ -22,6 +22,7 @@ dinkydb-core = { path = "../dinkydb-core" }
 dinkydb-io = { path = "../dinkydb-io" }
 dinkydb-search = { path = "../dinkydb-search" }
 dinkydb-server = { path = "../dinkydb-server" }
+dinkydb-sql = { path = "../dinkydb-sql" }
 dinkydb-sync = { path = "../dinkydb-sync" }
 dinkydb-hw = { workspace = true }
 dinkydb-math = { workspace = true }

@@ -3,10 +3,12 @@
 #![forbid(unsafe_code)]
 
 mod ai;
+mod docs_cmd;
 mod dump;
 mod extra;
 mod kb;
 mod maint;
+mod mcp;
 mod ops;
 
 use std::env;
@@ -91,6 +93,8 @@ fn main() -> ExitCode {
         Some("serve") => run_serve(&args[1..]),
         Some("serve-rpc") => run_serve_rpc(&args[1..]),
         Some("kb") => kb::run(&args[1..]),
+        Some("docs") => docs_cmd::run_docs(&args[1..]),
+        Some("mcp") => mcp::run_mcp(&args[1..]),
         _ => {
             println!("dinky {}\n{TAGLINE}\n", env!("CARGO_PKG_VERSION"));
             println!("Commands:");
@@ -123,6 +127,10 @@ fn main() -> ExitCode {
             println!(
                 "  dinky kb [--source <DIR>]... [--index <kb.dinky>] [--ai] [--top <N>] <index|search|tags|peek|get|refs|stale|status>"
             );
+            println!(
+                "  dinky docs <list|topic|item|search> [--kind <KIND>] [--ai|--json] [--top <N>]"
+            );
+            println!("  dinky mcp");
             #[cfg(feature = "legacy-file-import")]
             {
                 println!("  dinky convert --from-legacy-file <in.db> <out.dinky>");

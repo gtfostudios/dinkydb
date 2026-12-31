@@ -350,6 +350,7 @@ dependencies = [
  "dinkydb-search",
  "dinkydb-sec",
  "dinkydb-server",
+ "dinkydb-sql",
  "dinkydb-sync",
  "serde",
  "serde_json",
