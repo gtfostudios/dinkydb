@@ -75,6 +75,20 @@
 
 ## Remaining Work
 
+### Desktop Web UI & Installable PWA (`dinky serve --web` / `dinky-web`)
+First-class desktop database administration targeting GNOME/Ubuntu, KDE, Windows, and macOS as an installable Progressive Web App with zero Electron/Chromium runtime overhead:
+- [ ] **Embedded Dark Zinc Web UI + PWA shell**: Self-contained HTML/CSS/JS bundle compiled into Rust (`manifest.json`, Service Worker for offline shell caching, desktop window-controls overlay, adaptive SVG icons) styled in GTFO Dark Zinc
+- [ ] **Thin Rust HTTP/WebSocket bridge (`dinky serve --web`)**: Single-server web UI served directly from the `dinky` daemon over loopback/TLS with streaming query results, cancellation, and live telemetry frames over WebSocket
+- [ ] **Lightweight multi-server hub (`dinky-web`)**: Optional local desktop hub backed by `dinkydb-client` (`DNKY` v2 + TLS 1.3 TOFU), `gtfo-net::discover` (mDNS LAN auto-discovery), and embedded `dinkydb` for managing multiple remote daemons alongside direct local `.dinky` files
+- [ ] **phpMyAdmin-class desktop workbench**:
+  - Persistent server, database, table, view, and index tree sidebar
+  - Multi-tab SQL worksheets with schema-aware autocomplete, query history, and visual `EXPLAIN` plan inspection
+  - Paginated data grid with inline row/cell editing, column sorting/filtering, and full-value cell inspector
+  - Visual table, index, and foreign-key designer (DDL preview + apply)
+  - Streaming CSV, JSON, and SQL dump import & export
+  - Argon2id user and privilege/grant management matrix
+  - Live `PROCESSLIST` / `KILL` view and real-time server metrics dashboard (buffer pool, WAL, throughput, latency)
+
 ### Wave 4 — Open-Source Readiness & Dependency Decoupling (Deferred Until Pre-Publish)
 Root `Cargo.toml` currently has 8 external sibling path dependencies:
 - **Private (MUST decouple before open-sourcing)**:
