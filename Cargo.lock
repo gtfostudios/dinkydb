@@ -355,6 +355,7 @@ dependencies = [
  "dinkydb-server",
  "dinkydb-sql",
  "dinkydb-sync",
+ "dinkydb-web",
  "serde",
  "serde_json",
 ]
@@ -668,6 +669,26 @@ dependencies = [
  "dinkydb-sim",
  "thiserror 2.0.26",
  "zeroize",
+]
+
+[[package]]
+name = "dinkydb-web"
+version = "0.4.3"
+dependencies = [
+ "base64",
+ "bytes",
+ "dinkydb",
+ "dinkydb-client",
+ "dinkydb-codec",
+ "dinkydb-core",
+ "dinkydb-sec",
+ "dinkydb-server",
+ "dinkydb-sql",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "thiserror 2.0.26",
 ]
 
 [[package]]

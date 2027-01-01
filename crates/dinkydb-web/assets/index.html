@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark-zinc">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#09090B">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="DinkyDB Studio — Desktop Database Workbench and Installable PWA">
+  <title>DinkyDB Studio</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/assets/icons/icon-192.svg">
+  <link rel="stylesheet" href="/assets/styles/tokens.css">
+  <link rel="stylesheet" href="/assets/styles/app.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Top Bar (48px, PWA window-controls-overlay aware) -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button id="btn-toggle-sidebar" class="icon-btn" type="button" aria-label="Toggle sidebar" aria-expanded="true" title="Toggle sidebar (Ctrl+B)">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2"/>
+            <line x1="9" y1="3" x2="9" y2="21"/>
+          </svg>
+        </button>
+
+        <div class="brand">
+          <svg class="brand-mark" width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="28" height="28" rx="6" fill="#121214" stroke="#2563EB" stroke-width="2"/>
+            <ellipse cx="16" cy="10.5" rx="7" ry="2.75" stroke="#3B82F6" stroke-width="1.8"/>
+            <path d="M9 10.5V21.5C9 23.02 12.13 24.25 16 24.25C19.87 24.25 23 23.02 23 21.5V10.5" stroke="#F4F4F5" stroke-width="1.8"/>
+            <path d="M9 16C9 17.52 12.13 18.75 16 18.75C19.87 18.75 23 17.52 23 16" stroke="#A1A1AA" stroke-width="1.5"/>
+          </svg>
+          <span class="brand-name">DinkyDB</span>
+          <span id="brand-mode-badge" class="badge badge-muted">Studio</span>
+        </div>
+
+        <div class="topbar-sep" aria-hidden="true"></div>
+
+        <div class="connection-breadcrumb" aria-label="Active connection and database">
+          <span id="topbar-conn-dot" class="status-dot" aria-hidden="true"></span>
+          <select id="topbar-conn-select" class="select-compact" aria-label="Active server connection"></select>
+          <span class="breadcrumb-slash" aria-hidden="true">/</span>
+          <select id="topbar-db-select" class="select-compact" aria-label="Active database"></select>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="safety-segmented" class="segmented" role="group" aria-label="Execution safety mode">
+          <button type="button" class="seg-btn" data-safety="readonly" aria-pressed="false" title="Read-Only: blocks all writes and DDL">Read-Only</button>
+          <button type="button" class="seg-btn" data-safety="safe" aria-pressed="true" title="Safe Write: confirms destructive statements">Safe</button>
+          <button type="button" class="seg-btn" data-safety="unrestricted" aria-pressed="false" title="Unrestricted: executes writes without extra prompts">Unrestricted</button>
+        </div>
+
+        <button id="btn-install-pwa" class="btn btn-neutral btn-sm hidden" type="button" aria-label="Install DinkyDB Studio app">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>Install</span>
+        </button>
+
+        <button id="btn-security-shield" class="btn btn-sm btn-shield" type="button" aria-label="Security, TLS, and license details" title="Security &amp; Connection Info">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <polyline points="9 12 11 14 15 10"/>
+          </svg>
+          <span id="shield-label">Shield</span>
+        </button>
+
+        <button id="btn-logout" class="btn btn-sm hidden" type="button" aria-label="Sign out" title="Sign out">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+            <polyline points="16 17 21 12 16 7"/>
+            <line x1="21" y1="12" x2="9" y2="12"/>
+          </svg>
+          <span>Sign Out</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Body: Collapsible Sidebar + Workbench -->
+    <div class="workspace-body">
+      <aside id="sidebar" class="sidebar" aria-label="Servers and schema explorer">
+        <div id="sidebar-hub-section" class="sidebar-section hidden">
+          <div class="sidebar-section-header">
+            <span class="sidebar-heading">Connections</span>
+          </div>
+          <div class="sidebar-action-bar">
+            <button id="btn-connect-server" class="btn btn-xs btn-primary" type="button" aria-label="Connect remote server" title="Connect Server">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>Connect</span>
+            </button>
+            <button id="btn-scan-lan" class="btn btn-xs" type="button" aria-label="Scan local network" title="Scan LAN">
+              <span>Scan LAN</span>
+            </button>
+            <button id="btn-open-local-file" class="btn btn-xs" type="button" aria-label="Open local .dinky file" title="Open Local .dinky File">
+              <span>Open File</span>
+            </button>
+          </div>
+          <div id="sidebar-connections-list" class="sidebar-list"></div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="sidebar-section-header">
+            <span class="sidebar-heading">Databases</span>
+          </div>
+          <div class="sidebar-action-bar">
+            <button id="btn-create-db" class="btn btn-xs" type="button" aria-label="Create database" title="Create Database">+ New DB</button>
+            <button id="btn-db-actions" class="btn btn-xs" type="button" aria-label="Database actions and maintenance" title="Database Actions (Clone / Maintenance / Drop)">Manage</button>
+            <button id="btn-refresh-schema" class="btn btn-xs" type="button" aria-label="Refresh schema tree" title="Refresh Schema">Sync</button>
+          </div>
+          <div id="sidebar-db-list" class="sidebar-list sidebar-db-list"></div>
+        </div>
+
+        <div class="sidebar-section sidebar-schema-section">
+          <div class="sidebar-section-header">
+            <span class="sidebar-heading">Schema Explorer</span>
+            <button id="btn-new-table-sidebar" class="btn btn-xs" type="button" aria-label="Create new table" title="New Table">+ Table</button>
+          </div>
+          <div class="sidebar-filter-wrap">
+            <input id="sidebar-filter-input" class="input input-sm" type="search" placeholder="Filter objects..." aria-label="Filter schema objects">
+          </div>
+          <div id="sidebar-schema-tree" class="schema-tree" role="tree" aria-label="Database schema objects"></div>
+        </div>
+      </aside>
+
+      <main class="main-workbench" role="main">
+        <!-- Primary Workbench Tabs -->
+        <nav class="workbench-tabs" role="tablist" aria-label="Workbench views">
+          <button id="tab-btn-grid" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-grid" data-tab="grid">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+            <span>Data Grid</span>
+          </button>
+          <button id="tab-btn-sql" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-sql" data-tab="sql">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>SQL Editor</span>
+          </button>
+          <button id="tab-btn-designer" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-designer" data-tab="designer">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+            <span>Structure &amp; DDL</span>
+          </button>
+          <button id="tab-btn-import-export" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-import-export" data-tab="import_export">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+            <span>Import / Export</span>
+          </button>
+          <button id="tab-btn-users" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-users" data-tab="users">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span>Users &amp; Grants</span>
+          </button>
+          <button id="tab-btn-monitor" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-monitor" data-tab="monitor">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span>Monitor</span>
+          </button>
+        </nav>
+
+        <!-- Panels -->
+        <section id="panel-grid" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-grid"></section>
+        <section id="panel-sql" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-sql"></section>
+        <section id="panel-designer" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-designer"></section>
+        <section id="panel-import-export" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-import-export"></section>
+        <section id="panel-users" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-users"></section>
+        <section id="panel-monitor" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-monitor"></section>
+      </main>
+    </div>
+
+    <!-- Bottom Live Status Bar (28px) -->
+    <footer class="statusbar" role="contentinfo">
+      <div class="statusbar-left">
+        <span id="status-conn-dot" class="status-dot" aria-hidden="true"></span>
+        <span id="status-conn-label">Initializing...</span>
+        <span class="statusbar-sep" aria-hidden="true">|</span>
+        <span id="status-db-label">No database</span>
+        <span class="statusbar-sep" aria-hidden="true">|</span>
+        <span id="status-safety-label">Safe Write</span>
+      </div>
+      <div class="statusbar-right">
+        <span id="status-ws-label" class="tabular">Telemetry: idle</span>
+        <span class="statusbar-sep" aria-hidden="true">|</span>
+        <span id="status-qps-label" class="tabular">0.0 QPS</span>
+        <span class="statusbar-sep" aria-hidden="true">|</span>
+        <span id="status-version-label" class="tabular">DinkyDB</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Login Overlay (Embedded Auth Mode) -->
+  <div id="login-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="login-title">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <div class="brand">
+          <svg class="brand-mark" width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="28" height="28" rx="6" fill="#121214" stroke="#2563EB" stroke-width="2"/>
+            <ellipse cx="16" cy="10.5" rx="7" ry="2.75" stroke="#3B82F6" stroke-width="1.8"/>
+            <path d="M9 10.5V21.5C9 23.02 12.13 24.25 16 24.25C19.87 24.25 23 23.02 23 21.5V10.5" stroke="#F4F4F5" stroke-width="1.8"/>
+          </svg>
+          <h2 id="login-title" class="modal-title">Sign in to DinkyDB</h2>
+        </div>
+      </div>
+      <form id="login-form" class="modal-body">
+        <p class="text-secondary">Authentication is enabled on this DinkyDB server. Enter your credentials to start a session.</p>
+        <div class="form-field">
+          <label for="login-username">Username</label>
+          <input id="login-username" class="input" name="username" type="text" autocomplete="username" required>
+        </div>
+        <div class="form-field">
+          <label for="login-password">Password</label>
+          <input id="login-password" class="input" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <div id="login-error" class="inline-alert alert-error hidden" role="alert"></div>
+        <div class="modal-footer-inline">
+          <button id="login-submit" class="btn btn-primary btn-full" type="submit">Sign In</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Dynamic Modal Container -->
+  <div id="modal-root" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title"></div>
+
+  <!-- Toast Stack -->
+  <div id="toast-root" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <script defer src="/assets/js/state.js"></script>
+  <script defer src="/assets/js/api.js"></script>
+  <script defer src="/assets/js/modals.js"></script>
+  <script defer src="/assets/js/sidebar.js"></script>
+  <script defer src="/assets/js/grid.js"></script>
+  <script defer src="/assets/js/sql_editor.js"></script>
+  <script defer src="/assets/js/designer.js"></script>
+  <script defer src="/assets/js/import_export.js"></script>
+  <script defer src="/assets/js/users.js"></script>
+  <script defer src="/assets/js/monitor.js"></script>
+  <script defer src="/assets/js/app.js"></script>
+</body>
+</html>

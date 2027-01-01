@@ -21,6 +21,7 @@ members = [
     "crates/dinkydb-sync",
     "crates/dinkydb-client",
     "crates/dinkydb-server",
+    "crates/dinkydb-web",
     "crates/dinkydb-sim",
     "crates/dinkydb",
     "crates/dinkydb-ffi",

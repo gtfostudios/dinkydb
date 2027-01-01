@@ -10,7 +10,8 @@ name = "dinky"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["web"]
+web = ["dep:dinkydb-web"]
 legacy-file-import = ["dinkydb-server/legacy-file-import"]
 legacy-wire-import = ["dinkydb-server/legacy-wire-import"]
 
@@ -27,6 +28,7 @@ dinkydb-search = { path = "../dinkydb-search" }
 dinkydb-server = { path = "../dinkydb-server" }
 dinkydb-sql = { path = "../dinkydb-sql" }
 dinkydb-sync = { path = "../dinkydb-sync" }
+dinkydb-web = { path = "../dinkydb-web", optional = true }
 dinkydb-hw = { workspace = true }
 dinkydb-math = { workspace = true }
 dinkydb-sandbox = { workspace = true }

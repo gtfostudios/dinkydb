@@ -1,0 +1,68 @@
+/* GTFO Dark Zinc Desktop Design Tokens — Strict Monochrome Zinc + Electric Blue */
+
+@font-face {
+  font-family: 'Google Sans Flex';
+  src: url('/assets/fonts/google_sans_flex.ttf') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Google Sans Code';
+  src: url('/assets/fonts/google_sans_code.ttf') format('truetype');
+  font-weight: 300 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  /* Core Surfaces (Zero blue-slate, zero drop shadows) */
+  --bg-canvas: #000000;
+  --bg-surface: #09090B;
+  --bg-card: #121214;
+  --bg-control: #1A1A1E;
+  --bg-btn-neutral: #1E1E22;
+  --bg-btn-neutral-hover: #27272C;
+  --bg-active-tint: #101B33;
+  --bg-danger-tint: #231113;
+
+  /* Borders & Hairlines */
+  --border-card: #242428;
+  --border-divider: #1F1F23;
+  --border-control: #2C2C32;
+  --border-focus: #3B82F6;
+
+  /* Text Hierarchy */
+  --text-primary: #F4F4F5;
+  --text-secondary: #A1A1AA;
+  --text-muted: #8E8E93;
+
+  /* Brand & Semantic Accents (ZERO amber/yellow/orange/brown) */
+  --primary-blue: #2563EB;
+  --primary-blue-hover: #1D4ED8;
+  --accent-blue: #3B82F6;
+  --success-dot: #4ADE80;
+  --danger-bg: #DC2626;
+  --danger-bg-hover: #B91C1C;
+  --danger-text: #F04A4A;
+
+  /* Typography */
+  --font-sans: 'Google Sans Flex', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Google Sans Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --text-xs: 13px;   /* Status bar / micro metadata only */
+  --text-sm: 14px;   /* Comfortable compact floor: body, grid, SQL */
+  --text-md: 15px;
+  --text-lg: 17px;
+  --text-xl: 20px;
+
+  /* Radii & Dimensions */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --topbar-h: 48px;
+  --sidebar-w: 260px;
+  --statusbar-h: 28px;
+  --tabs-h: 40px;
+}

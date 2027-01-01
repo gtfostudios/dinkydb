@@ -1232,6 +1232,22 @@ impl DinkySqlServer {
             .map(|id| id.cert_sha256.as_str())
     }
 
+    /// Returns the server's TLS 1.3 `ServerConfig` so co-hosted bridges (`dinky serve --web --web-tls`)
+    /// can reuse the daemon's certificate identity cleanly.
+    #[inline]
+    pub fn tls_server_config(&self) -> Option<Arc<rustls::ServerConfig>> {
+        self.shared
+            .tls_identity
+            .as_ref()
+            .map(|id| Arc::clone(&id.server_config))
+    }
+
+    /// Returns `true` when password or multi-user authentication is required for client sessions.
+    #[inline]
+    pub fn auth_enabled(&self) -> bool {
+        self.shared.auth_is_required()
+    }
+
     /// Returns the bound UDP address of the opt-in mDNS discovery responder, if enabled.
     #[inline]
     pub fn mdns_local_addr(&self) -> Option<SocketAddr> {
@@ -2465,7 +2481,9 @@ fn dispatch_authenticated_rpc(
         }
         Request::CreateTable { name } => {
             if !session.principal.can_write() {
-                return Err("[SQLSTATE:42000] Access denied: readonly role cannot create tables".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: readonly role cannot create tables".into(),
+                );
             }
             let _ = session.ensure_engine(shared).map_err(|e| e.message)?;
             let db = &session.db_entry.as_ref().unwrap().db;
@@ -2521,7 +2539,9 @@ fn dispatch_authenticated_rpc(
         }
         Request::Checkpoint => {
             if !session.principal.is_admin() {
-                return Err("[SQLSTATE:42000] Access denied: admin role required for Checkpoint".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for Checkpoint".into(),
+                );
             }
             let mut total_pages = 0usize;
             if let Some(ref entry) = session.db_entry {
@@ -2641,7 +2661,9 @@ fn dispatch_authenticated_rpc(
             if_not_exists,
         } => {
             if !session.principal.is_admin() {
-                return Err("[SQLSTATE:42000] Access denied: admin role required for CreateDb".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for CreateDb".into(),
+                );
             }
             let lower = shared
                 .validate_db_name(&name)
@@ -2662,7 +2684,9 @@ fn dispatch_authenticated_rpc(
         }
         Request::DropDb { name, if_exists } => {
             if !session.principal.is_admin() {
-                return Err("[SQLSTATE:42000] Access denied: admin role required for DropDb".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for DropDb".into(),
+                );
             }
             let lower = shared
                 .validate_db_name(&name)
@@ -2681,7 +2705,9 @@ fn dispatch_authenticated_rpc(
         }
         Request::CloneDb { src, dst } => {
             if !session.principal.is_admin() {
-                return Err("[SQLSTATE:42000] Access denied: admin role required for CloneDb".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for CloneDb".into(),
+                );
             }
             let src_lower = shared
                 .validate_db_name(&src)
@@ -2696,7 +2722,9 @@ fn dispatch_authenticated_rpc(
         }
         Request::ListSessions => {
             if !session.principal.is_admin() {
-                return Err("[SQLSTATE:42000] Access denied: admin role required for ListSessions".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for ListSessions".into(),
+                );
             }
             let mut list: Vec<SessionInfo> = shared
                 .active_sessions
@@ -2708,7 +2736,9 @@ fn dispatch_authenticated_rpc(
         }
         Request::KillSession { conn_id } => {
             if !session.principal.is_admin() {
-                return Err("[SQLSTATE:42000] Access denied: admin role required for KillSession".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for KillSession".into(),
+                );
             }
             if conn_id == session.conn_id {
                 return Err("cannot kill own admin session".to_string());
@@ -2727,7 +2757,9 @@ fn dispatch_authenticated_rpc(
         }
         Request::ListUsers => {
             if !session.principal.is_admin() {
-                return Err("[SQLSTATE:42000] Access denied: admin role required for ListUsers".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for ListUsers".into(),
+                );
             }
             Ok(Response::Users(shared.auth_store.list_users()))
         }
@@ -2738,7 +2770,9 @@ fn dispatch_authenticated_rpc(
             databases,
         } => {
             if !session.principal.is_admin() {
-                return Err("[SQLSTATE:42000] Access denied: admin role required for CreateUser".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for CreateUser".into(),
+                );
             }
             shared
                 .auth_store
@@ -2751,7 +2785,9 @@ fn dispatch_authenticated_rpc(
             if_exists,
         } => {
             if !session.principal.is_admin() {
-                return Err("[SQLSTATE:42000] Access denied: admin role required for DropUser".into());
+                return Err(
+                    "[SQLSTATE:42000] Access denied: admin role required for DropUser".into(),
+                );
             }
             shared
                 .auth_store
@@ -5598,7 +5634,9 @@ fn handle_sql_create_user(
 
     while idx < toks.len() {
         if toks[idx].eq_ignore_ascii_case("IDENTIFIED")
-            && toks.get(idx + 1).is_some_and(|s| s.eq_ignore_ascii_case("BY"))
+            && toks
+                .get(idx + 1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("BY"))
         {
             let Some(pw) = toks.get(idx + 2) else {
                 return Err(WireError::new(
@@ -5731,7 +5769,9 @@ fn handle_sql_alter_user(
 
     while idx < toks.len() {
         if toks[idx].eq_ignore_ascii_case("IDENTIFIED")
-            && toks.get(idx + 1).is_some_and(|s| s.eq_ignore_ascii_case("BY"))
+            && toks
+                .get(idx + 1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("BY"))
         {
             let Some(pw) = toks.get(idx + 2) else {
                 return Err(WireError::new(
@@ -5744,11 +5784,7 @@ fn handle_sql_alter_user(
             idx += 3;
         } else if toks[idx].eq_ignore_ascii_case("ROLE") {
             let Some(r_str) = toks.get(idx + 1) else {
-                return Err(WireError::new(
-                    1064,
-                    "42000",
-                    "Expected role after ROLE",
-                ));
+                return Err(WireError::new(1064, "42000", "Expected role after ROLE"));
             };
             let r = UserRole::parse_str(r_str).ok_or_else(|| {
                 WireError::new(
@@ -5962,11 +5998,7 @@ fn handle_sql_kill(
         )
     })?;
     if conn_id == session.conn_id {
-        return Err(WireError::new(
-            1095,
-            "HY000",
-            "Cannot KILL own session",
-        ));
+        return Err(WireError::new(1095, "HY000", "Cannot KILL own session"));
     }
     let killed = shared
         .active_sessions
@@ -6075,7 +6107,10 @@ fn handle_show_create_table(
     if let Some(ref entry) = session.db_entry {
         if entry.db.table_names().iter().any(|t| t == CATALOG_TABLE) {
             let hi = vec![0xFFu8; 256];
-            if let Ok(kvs) = entry.db.run_tx(8, |tx| tx.scan_range(CATALOG_TABLE, &[], &hi)) {
+            if let Ok(kvs) = entry
+                .db
+                .run_tx(8, |tx| tx.scan_range(CATALOG_TABLE, &[], &hi))
+            {
                 let mut best_seq = i64::MIN;
                 for (_k, v) in kvs {
                     if let Ok(vals) = decode_row(&v) {
@@ -6168,7 +6203,10 @@ fn handle_show_index(
     if let Some(ref entry) = session.db_entry {
         if entry.db.table_names().iter().any(|t| t == CATALOG_TABLE) {
             let hi = vec![0xFFu8; 256];
-            if let Ok(kvs) = entry.db.run_tx(8, |tx| tx.scan_range(CATALOG_TABLE, &[], &hi)) {
+            if let Ok(kvs) = entry
+                .db
+                .run_tx(8, |tx| tx.scan_range(CATALOG_TABLE, &[], &hi))
+            {
                 let mut catalog_indexes = Vec::new();
                 for (_k, v) in kvs {
                     if let Ok(vals) = decode_row(&v) {

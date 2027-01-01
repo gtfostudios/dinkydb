@@ -55,6 +55,7 @@ pub(crate) const WRAPPER_ALIASES: &[(&str, &str)] = &[
     ("dinkydiff", "diff"),
     ("dinkykb", "kb"),
     ("dinkyd", "serve"),
+    ("dinky-web", "web"),
     ("dinkysync", "sync"),
     ("dinkypax", "pax"),
 ];
@@ -140,6 +141,8 @@ fn main() -> ExitCode {
         Some("convert") => run_convert(&args[1..]),
         Some("serve") => run_serve(&args[1..]),
         Some("serve-rpc") => run_serve_rpc(&args[1..]),
+        #[cfg(feature = "web")]
+        Some("web") => run_web(&args[1..]),
         Some("kb") => kb::run(&args[1..]),
         Some("docs") => docs_cmd::run_docs(&args[1..]),
         Some("mcp") => mcp::run_mcp(&args[1..]),
@@ -186,7 +189,11 @@ fn main() -> ExitCode {
             println!("  dinky ready [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [--timeout <SECS>] [--json | --ai]");
             println!("  dinky admin [-h <HOST>] [-P <PORT>] [-S <SOCK>] [-D <DB>] [--json | --ai] [--top <N>] <ping|status|databases|stats|checkpoint|vacuum|analyze|create-db|drop-db|clone-db|backup-db|queries|kill>");
             println!(
-                "  dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]"
+                "  dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--web [--web-listen 127.0.0.1:7480] [--web-tls]] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]"
+            );
+            #[cfg(feature = "web")]
+            println!(
+                "  dinky web [--listen 127.0.0.1:7480] [--open] [--data-dir <DIR>] [--tls-self-signed | --tls-cert <PATH> --tls-key <PATH>]"
             );
             println!("  dinky serve-rpc <path.dinky> --socket <path.sock>");
             println!(
@@ -209,7 +216,7 @@ fn main() -> ExitCode {
             }
             println!("\nWrapper aliases (multi-call argv[0] symlinks/shims):");
             println!("  dinkydump, dinkyrestore, dinkybackup, dinkyexport, dinkyadmin,");
-            println!("  dinkycheck, dinkytop, dinkybench, dinkydiff, dinkykb, dinkyd");
+            println!("  dinkycheck, dinkytop, dinkybench, dinkydiff, dinkykb, dinkyd, dinky-web");
             ExitCode::SUCCESS
         }
     }
@@ -1303,13 +1310,21 @@ fn ensure_linux_malloc_arena_tuning() {}
 
 fn run_serve(args: &[String]) -> ExitCode {
     ensure_linux_malloc_arena_tuning();
-    let usage = "usage: dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--rpc-socket <PATH> | --no-rpc-socket] [--rpc-tcp <HOST:PORT> | --no-rpc-tcp] [--no-legacy-wire] [--tls-self-signed | --tls-cert <PATH> --tls-key <PATH>] [--lan-discover] [--auto-tune <off|embedded|edge|server|dedicated>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--max-open-dbs <N>] [--idle-timeout <SECS>] [--idle-tx-timeout <SECS>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]";
+    let usage = "usage: dinky serve --data-dir <DIR> [--socket <PATH>] [--tcp <HOST:PORT>] [--rpc-socket <PATH> | --no-rpc-socket] [--rpc-tcp <HOST:PORT> | --no-rpc-tcp] [--no-legacy-wire] [--web [--web-listen 127.0.0.1:7480] [--web-tls]] [--tls-self-signed | --tls-cert <PATH> --tls-key <PATH>] [--lan-discover] [--auto-tune <off|embedded|edge|server|dedicated>] [--buffer-pool-mib <MIB>] [--max-connections <N>] [--max-open-dbs <N>] [--idle-timeout <SECS>] [--idle-tx-timeout <SECS>] [--password <PW>] [--password-file <PATH>] [--config <dinkydb.toml>]";
     let mut data_dir: Option<PathBuf> = None;
     let mut unix_socket: Option<PathBuf> = None;
     let mut tcp_addr: Option<SocketAddr> = None;
     let mut rpc_unix_override: Option<Option<PathBuf>> = None;
     let mut rpc_tcp_override: Option<Option<SocketAddr>> = None;
     let mut enable_legacy_wire = true;
+    #[cfg(feature = "web")]
+    let mut enable_web = false;
+    #[cfg(feature = "web")]
+    let mut web_listen: SocketAddr = dinkydb_web::DEFAULT_WEB_LISTEN
+        .parse()
+        .expect("valid default web listen addr");
+    #[cfg(feature = "web")]
+    let mut web_tls = false;
     let mut tls_self_signed = false;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
@@ -1389,6 +1404,35 @@ fn run_serve(args: &[String]) -> ExitCode {
             }
             "--no-legacy-wire" => {
                 enable_legacy_wire = false;
+                i += 1;
+            }
+            #[cfg(feature = "web")]
+            "--web" => {
+                enable_web = true;
+                i += 1;
+            }
+            #[cfg(feature = "web")]
+            "--web-listen" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --web-listen requires <HOST:PORT>");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<SocketAddr>() {
+                    Ok(addr) => {
+                        web_listen = addr;
+                        enable_web = true;
+                    }
+                    Err(e) => {
+                        eprintln!("error: invalid --web-listen address '{val}': {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            #[cfg(feature = "web")]
+            "--web-tls" => {
+                web_tls = true;
+                enable_web = true;
                 i += 1;
             }
             "--tls-self-signed" => {
@@ -1612,6 +1656,11 @@ fn run_serve(args: &[String]) -> ExitCode {
     if let Some(rpc_tcp) = rpc_tcp_override {
         cfg.rpc_tcp_addr = rpc_tcp;
     }
+    #[cfg(feature = "web")]
+    if enable_web && cfg.rpc_unix_socket.is_none() && cfg.rpc_tcp_addr.is_none() {
+        // Ensure `--web` always has a local DNKY v2 RPC endpoint even if both RPC flags were disabled.
+        cfg.rpc_tcp_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    }
     cfg.password = password;
     if let Some(mode) = auto_tune_cli {
         cfg.auto_tune.mode = mode;
@@ -1686,6 +1735,63 @@ fn run_serve(args: &[String]) -> ExitCode {
             if let Some(plan) = srv.autotune_plan() {
                 println!("dinkydb auto-tune: {}", plan.summary_line());
             }
+
+            // Start embedded Web UI listener BEFORE Landlock sandbox confinement so socket bind succeeds.
+            #[cfg(feature = "web")]
+            let _web_srv = if enable_web {
+                if !web_listen.ip().is_loopback() && !web_tls {
+                    eprintln!(
+                        "warning: --web-listen {web_listen} is non-loopback without --web-tls; consider enabling TLS"
+                    );
+                }
+                let rpc_socket = srv.rpc_socket_path().map(Path::to_path_buf).or_else(|| {
+                    (!enable_legacy_wire)
+                        .then(|| srv.socket_path().map(Path::to_path_buf))
+                        .flatten()
+                });
+                let (tls_server_config, tls_config) = if web_tls {
+                    if let Some(shared_tls) = srv.tls_server_config() {
+                        (Some(shared_tls), None)
+                    } else {
+                        (
+                            None,
+                            Some(ServerTlsConfig::SelfSigned {
+                                extra_sans: Vec::new(),
+                                persist_in_data_dir: true,
+                            }),
+                        )
+                    }
+                } else {
+                    (None, None)
+                };
+                let web_cfg = dinkydb_web::WebServerConfig {
+                    listen_addr: web_listen,
+                    mode: dinkydb_web::WebMode::Embedded {
+                        rpc_socket,
+                        rpc_tcp: srv.rpc_tcp_addr(),
+                        rpc_tls_sha256: srv.tls_cert_sha256().map(str::to_string),
+                        auth_enabled: srv.auth_enabled(),
+                    },
+                    data_dir: srv.data_dir().to_path_buf(),
+                    tls_server_config,
+                    tls_config,
+                    max_connections: dinkydb_web::MAX_WEB_CONNECTIONS,
+                };
+                match dinkydb_web::WebServer::start(web_cfg) {
+                    Ok(ws) => {
+                        println!("dinkydb web UI listening on {} (mode: embedded)", ws.url());
+                        Some(ws)
+                    }
+                    Err(e) => {
+                        eprintln!("web UI startup error: {e}");
+                        srv.shutdown();
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+
             // Apply unprivileged Landlock FS + W^X seccomp self-confinement after socket bind.
             let mut sb_policy =
                 dinkydb_sandbox::SandboxPolicy::standard(dinkydb_sandbox::SandboxMode::Auto)
@@ -1709,6 +1815,139 @@ fn run_serve(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("serve error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(feature = "web")]
+fn run_web(args: &[String]) -> ExitCode {
+    let usage = "usage: dinky web [--listen 127.0.0.1:7480] [--open] [--data-dir <DIR>] [--tls-self-signed | --tls-cert <PATH> --tls-key <PATH>]";
+    let mut listen_addr: SocketAddr = dinkydb_web::DEFAULT_WEB_LISTEN
+        .parse()
+        .expect("valid default web listen addr");
+    let mut open_browser = false;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut tls_self_signed = false;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{usage}");
+                return ExitCode::SUCCESS;
+            }
+            "--listen" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --listen requires <HOST:PORT>");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<SocketAddr>() {
+                    Ok(addr) => listen_addr = addr,
+                    Err(e) => {
+                        eprintln!("error: invalid --listen address '{val}': {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--open" => {
+                open_browser = true;
+                i += 1;
+            }
+            "--data-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --data-dir requires a directory path");
+                    return ExitCode::FAILURE;
+                };
+                data_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--tls-self-signed" => {
+                tls_self_signed = true;
+                i += 1;
+            }
+            "--tls-cert" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --tls-cert requires a PEM file path");
+                    return ExitCode::FAILURE;
+                };
+                tls_cert = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--tls-key" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --tls-key requires a PEM file path");
+                    return ExitCode::FAILURE;
+                };
+                tls_key = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unknown web option '{other}'");
+                eprintln!("{usage}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if tls_self_signed && (tls_cert.is_some() || tls_key.is_some()) {
+        eprintln!("error: cannot combine --tls-self-signed with --tls-cert/--tls-key");
+        return ExitCode::FAILURE;
+    }
+    if tls_cert.is_some() ^ tls_key.is_some() {
+        eprintln!("error: --tls-cert and --tls-key must be specified together");
+        return ExitCode::FAILURE;
+    }
+
+    let tls_config = if tls_self_signed {
+        Some(ServerTlsConfig::SelfSigned {
+            extra_sans: Vec::new(),
+            persist_in_data_dir: true,
+        })
+    } else if let (Some(cert_path), Some(key_path)) = (tls_cert, tls_key) {
+        Some(ServerTlsConfig::PemFiles {
+            cert_path,
+            key_path,
+        })
+    } else {
+        None
+    };
+
+    if !listen_addr.ip().is_loopback() && tls_config.is_none() {
+        eprintln!(
+            "warning: --listen {listen_addr} is non-loopback without TLS; consider --tls-self-signed or --tls-cert/--tls-key"
+        );
+    }
+
+    let resolved_data_dir = data_dir.unwrap_or_else(dinkydb_web::default_hub_data_dir);
+    let mut cfg = dinkydb_web::WebServerConfig::hub(listen_addr, resolved_data_dir.clone());
+    cfg.tls_config = tls_config;
+
+    match dinkydb_web::WebServer::start(cfg) {
+        Ok(ws) => {
+            let url = ws.url();
+            println!(
+                "dinkydb {} web studio listening on {} (mode: hub, data-dir: {})",
+                env!("CARGO_PKG_VERSION"),
+                url,
+                resolved_data_dir.display()
+            );
+            if let Some(fp) = ws.tls_cert_sha256() {
+                println!("dinkydb web TLS 1.3 enabled (SHA-256 fingerprint: {fp})");
+            }
+            let _ = std::io::stdout().flush();
+            if open_browser {
+                let _ = dinkydb_web::open_browser_url(&url);
+            }
+            loop {
+                std::thread::park();
+            }
+        }
+        Err(e) => {
+            eprintln!("web error: {e}");
             ExitCode::FAILURE
         }
     }
