@@ -2,11 +2,10 @@ name: "dinkydb"
 arch: "${PKG_ARCH}"
 platform: "linux"
 version: "${PKG_VERSION}"
-release: "2"
 section: "database"
 priority: "optional"
 maintainer: "GTFO Studios <packages@gtfostudios.com>"
-description: "Embedded & networked Rust HTAP SQL database server (dinky) and interactive SQL console client (dinky-client)"
+description: "Embedded & networked Rust HTAP SQL database server (dinky), interactive SQL console client (dinky-client), and desktop Web UI / PWA (dinky-web)"
 homepage: "https://github.com/gtfostudios/dinkydb"
 license: "MIT OR Apache-2.0"
 
@@ -54,11 +53,22 @@ contents:
     dst: "/usr/bin/dinkyd"
     type: symlink
   - src: "dinky"
+    dst: "/usr/bin/dinky-web"
+    type: symlink
+  - src: "dinky"
     dst: "/usr/bin/dinkysync"
     type: symlink
   - src: "dinky"
     dst: "/usr/bin/dinkypax"
     type: symlink
+  - src: "./packaging/dinky-web.desktop"
+    dst: "/usr/share/applications/dinky-web.desktop"
+    file_info:
+      mode: 0644
+  - src: "./crates/dinkydb-web/assets/icons/icon-512.svg"
+    dst: "/usr/share/icons/hicolor/scalable/apps/dinkydb.svg"
+    file_info:
+      mode: 0644
   - src: "${PKG_BIN_DIR}/libdinkydb_ffi.so"
     dst: "/usr/lib/${PKG_MULTIARCH}/libdinkydb_ffi.so"
     file_info:

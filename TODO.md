@@ -1,6 +1,6 @@
 # Roadmap (`TODO.md`)
 
-> **Current Version**: `0.4.3` (`main`, pure-Rust `/usr/local/bin/dinky` + `/usr/local/bin/dinky-client` + 13 multi-call companion wrappers, `DNKY` v2 RPC port `3466`, optional legacy wire port `3465`).
+> **Current Version**: `0.4.4` (`main`, pure-Rust `/usr/local/bin/dinky` + `/usr/local/bin/dinky-client` + 14 multi-call companion wrappers incl. `dinky-web`, `DNKY` v2 RPC port `3466`, Desktop Web UI / PWA port `7480`, optional legacy wire port `3465`).
 > **Native PHP 8.5 Extension Spec**: [`docs/php-extension.md`](docs/php-extension.md) (`dinkydb.so`, `DinkyDb\*` namespace over `DNKY` v2 binary wire).
 > **Architecture Rule**: Keep `#![forbid(unsafe_code)]` across `dinkydb-core`, `dinkydb-sql`, `dinkydb-exec`, `dinkydb-server`, `dinkydb-wire-client`, `dinkydb-ivm`, `dinkydb-pax`, `dinkydb-search`, `dinkydb-json`, `dinkydb-sync`, `dinkydb-sim`, `dinky-shell`, and `dinky-cli` (only `dinkydb-io/src/uring.rs`, `dinkydb-ffi`, `dinkydb-php`, and `dinky-client/src/tty.rs` isolate audited `unsafe` behind `#![deny(unsafe_op_in_unsafe_fn)]`).
 

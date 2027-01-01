@@ -5,6 +5,18 @@ Versioning follows SemVer 2.0.0 (`0.MINOR.PATCH` pre-1.0).
 
 ## [Unreleased]
 
+## [0.4.4] - 2027-01-01
+
+### Added
+- **Pure-Rust Desktop Web UI & Installable PWA (`crates/dinkydb-web`, `crates/dinky-cli`):**
+  - Added `#![forbid(unsafe_code)]` embedded HTTP/1.1 + WebSocket desktop workbench (`dinkydb-web`) compiled directly into the `dinky` binary with zero Electron/Chromium runtime overhead, serving a GTFO Dark Zinc installable PWA (`manifest.webmanifest`, offline Service Worker shell cache, desktop Window Controls Overlay, and scalable SVG icons) on `127.0.0.1:7480` with optional TLS 1.3.
+  - Added single-server embedded mode (`dinky serve --web [--web-listen <ADDR>] [--web-tls]`) and standalone multi-server studio hub mode (`dinky web [--listen <ADDR>] [--open] [--data-dir <DIR>] [--tls-self-signed | --tls-cert <PATH> --tls-key <PATH>]` / multi-call `dinky-web`) backed by embedded `hub_state.dinky` (`0o600`), managing remote `DNKY` v2 daemons (TLS 1.3 + SHA-256 TOFU pinning) alongside direct local `.dinky` files.
+  - Shipped full desktop database workbench capabilities: persistent server/database/table/view/index sidebar, multi-tab SQL worksheets with schema-aware autocomplete/snippets/history and visual `EXPLAIN` plan inspection, paginated data grid with inline row/cell editing and full-value inspector, visual table/index/foreign-key DDL designer, streaming CSV/JSON/SQL import & export, Argon2id user & privilege matrix, live `PROCESSLIST`/`KILL` + WebSocket telemetry metrics dashboard, and pure-std RFC 6762 mDNS + bounded `/24` TCP LAN server auto-discovery.
+- **Standalone `dinkydb-client`, Argon2id RBAC, TLS 1.3 TOFU, mDNS & Auto-Tune (`crates/dinkydb-client`, `crates/dinkydb-server`):**
+  - Extracted thin `#![forbid(unsafe_code)]` `dinkydb-client` crate for remote `DNKY` v2 + TLS 1.3 TOFU clients, added server Argon2id RBAC with per-database grants and SQL admin sugar, RFC 6762 mDNS service advertisement (`--lan-discover`), and hardware-aware `--auto-tune`.
+- **Linux & Windows `dinky-web` Packaging & Shell Completions (`packaging/`, `crates/dinky-cli`):**
+  - Added `dinky-web -> dinky` multi-call symlink, FreeDesktop `dinky-web.desktop` launcher + scalable `dinkydb.svg` icon (`packaging/nfpm.yaml`, `packaging/install-linux.sh`, `packaging/postinstall.sh`), Windows `dinky-web.cmd` (`dinky.exe web --open` on bare launch, pass-through with flags) shim and Start Menu shortcut (`packaging/windows/install-windows.ps1`, `packaging/windows/dinkydb-installer.iss`), and updated `dinky completions` with `web` and `dinky-web`.
+
 ## [0.4.3] - 2026-12-31
 
 ### Added

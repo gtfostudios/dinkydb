@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DinkyDB Studio
+GenericName=Database Administration Workbench
+Comment=Launch the DinkyDB Desktop Web UI & Installable PWA
+Exec=/usr/bin/dinky-web --open
+Icon=dinkydb
+Terminal=false
+Categories=Development;Database;
+Keywords=dinkydb;sql;database;studio;workbench;
+StartupNotify=false

@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "dinky-cli"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "bytes",
  "dinky-shell",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "dinky-client"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinky-shell",
  "dinkydb-hw",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "dinky-shell"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb",
  "dinkydb-config",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-core",
  "dinkydb-exec",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-bench"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb",
  "dinkydb-codec",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-client"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-codec",
  "dinkydb-core",
@@ -455,7 +455,7 @@ version = "0.1.0"
 
 [[package]]
 name = "dinkydb-core"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-codec",
  "dinkydb-hw",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-exec"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-core",
  "dinkydb-hw",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-ffi"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb",
  "jni",
@@ -502,7 +502,7 @@ version = "0.1.0"
 
 [[package]]
 name = "dinkydb-io"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-sec",
  "io-uring",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-ivm"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-core",
  "thiserror 2.0.26",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-json"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-codec",
  "dinkydb-core",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-pax"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-codec",
  "dinkydb-core",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-php"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb",
  "dinkydb-math",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-search"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-core",
  "dinkydb-hw",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-server"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb",
  "dinkydb-client",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-sim"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-io",
  "dinkydb-math",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-sql"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb-core",
  "dinkydb-hw",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-sync"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb",
  "dinkydb-core",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-web"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "base64",
  "bytes",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "dinkydb-wire-client"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dinkydb",
  "dinkydb-codec",

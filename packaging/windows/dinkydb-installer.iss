@@ -1,11 +1,11 @@
 ; DinkyDB Windows Installer (Inno Setup 6)
-; Ships dinky-client.exe (interactive SQL console) and dinky.exe (server/embedded CLI).
+; Ships dinky-client.exe (interactive SQL console) and dinky.exe (server/embedded CLI + dinky-web Studio).
 ; Supports silent unattended install via:
 ;   DinkyDB-Setup-x64.exe /SILENT /NORESTART
 
 #define MyAppName "DinkyDB"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.3"
+  #define MyAppVersion "0.4.4"
 #endif
 #define MyAppPublisher "GTFO Studios"
 #define MyAppURL "https://github.com/gtfostudios/dinkydb"
@@ -30,13 +30,13 @@ WizardStyle=modern
 ChangesEnvironment=yes
 
 [Types]
-Name: "full"; Description: "Full installation (dinky-client + dinky CLI/server)"
+Name: "full"; Description: "Full installation (dinky-client + dinky CLI/server + dinky-web Studio)"
 Name: "client"; Description: "Client only (dinky-client SQL console)"
 Name: "custom"; Description: "Custom installation"; Flags: iscustom
 
 [Components]
 Name: "client"; Description: "DinkyDB SQL Console Client (dinky-client.exe)"; Types: full client custom; Flags: fixed
-Name: "server"; Description: "DinkyDB Engine & Server CLI (dinky.exe)"; Types: full
+Name: "server"; Description: "DinkyDB Engine, Server CLI & Desktop Web Studio (dinky.exe + dinky-web)"; Types: full
 
 [Tasks]
 Name: "addpath"; Description: "Add DinkyDB bin directory to User PATH"; GroupDescription: "Command-Line Access:"
@@ -52,6 +52,7 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 
 [Icons]
 Name: "{group}\DinkyDB SQL Console"; Filename: "{app}\bin\dinky-client.exe"; Components: client
+Name: "{group}\DinkyDB Studio (Web UI)"; Filename: "{app}\bin\dinky.exe"; Parameters: "web --open"; Components: server
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Code]
@@ -73,6 +74,7 @@ begin
     SaveStringToFile(BinDir + '\dinkydiff.cmd',    '@echo off' + #13#10 + '"%~dp0dinky.exe" diff %*' + #13#10, False);
     SaveStringToFile(BinDir + '\dinkykb.cmd',      '@echo off' + #13#10 + '"%~dp0dinky.exe" kb %*' + #13#10, False);
     SaveStringToFile(BinDir + '\dinkyd.cmd',       '@echo off' + #13#10 + '"%~dp0dinky.exe" serve %*' + #13#10, False);
+    SaveStringToFile(BinDir + '\dinky-web.cmd',    '@echo off' + #13#10 + 'if "%~1"=="" (' + #13#10 + '  "%~dp0dinky.exe" web --open' + #13#10 + ') else (' + #13#10 + '  "%~dp0dinky.exe" web %*' + #13#10 + ')' + #13#10, False);
     SaveStringToFile(BinDir + '\dinkysync.cmd',    '@echo off' + #13#10 + '"%~dp0dinky.exe" sync %*' + #13#10, False);
     SaveStringToFile(BinDir + '\dinkypax.cmd',     '@echo off' + #13#10 + '"%~dp0dinky.exe" pax %*' + #13#10, False);
   end;

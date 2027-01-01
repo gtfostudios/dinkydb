@@ -100,10 +100,27 @@ if [[ "$MODE" == "full" || "$MODE" == "server" ]]; then
   echo "==> Installed: $BIN_DST/dinky"
 
   # Multi-call argv[0] companion wrapper symlinks sharing the single `dinky` binary
-  for wrapper in dinkydump dinkyrestore dinkybackup dinkyexport dinkyadmin dinkycheck dinkytop dinkybench dinkydiff dinkykb dinkyd dinkysync dinkypax; do
+  for wrapper in dinkydump dinkyrestore dinkybackup dinkyexport dinkyadmin dinkycheck dinkytop dinkybench dinkydiff dinkykb dinkyd dinky-web dinkysync dinkypax; do
     ln -sf dinky "$BIN_DST/$wrapper"
   done
-  echo "==> Installed companion symlinks: dinkydump, dinkyrestore, dinkybackup, dinkyexport, dinkyadmin, dinkycheck, dinkytop, dinkybench, dinkydiff, dinkykb, dinkyd, dinkysync, dinkypax"
+  echo "==> Installed companion symlinks: dinkydump, dinkyrestore, dinkybackup, dinkyexport, dinkyadmin, dinkycheck, dinkytop, dinkybench, dinkydiff, dinkykb, dinkyd, dinky-web, dinkysync, dinkypax"
+
+  # Install desktop launcher + scalable icon for GNOME/KDE (`dinky-web --open`)
+  if [[ "$(id -u)" -eq 0 ]]; then
+    SHARE_DST="$PREFIX/share"
+  else
+    SHARE_DST="${XDG_DATA_HOME:-$HOME/.local/share}"
+  fi
+  if [[ -f "$SCRIPT_DIR/dinky-web.desktop" ]]; then
+    mkdir -p "$SHARE_DST/applications"
+    sed "s|/usr/bin/dinky-web|$BIN_DST/dinky-web|g" "$SCRIPT_DIR/dinky-web.desktop" > "$SHARE_DST/applications/dinky-web.desktop"
+    chmod 0644 "$SHARE_DST/applications/dinky-web.desktop"
+    if [[ -f "$REPO_ROOT/crates/dinkydb-web/assets/icons/icon-512.svg" ]]; then
+      mkdir -p "$SHARE_DST/icons/hicolor/scalable/apps"
+      install -m 0644 "$REPO_ROOT/crates/dinkydb-web/assets/icons/icon-512.svg" "$SHARE_DST/icons/hicolor/scalable/apps/dinkydb.svg"
+    fi
+    echo "==> Installed desktop launcher: $SHARE_DST/applications/dinky-web.desktop"
+  fi
 
   if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
     if [[ "$(id -u)" -ne 0 ]]; then

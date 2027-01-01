@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Windows installer for the DinkyDB CLI suite (dinky-client.exe and dinky.exe).
+    Windows installer for the DinkyDB CLI & Web Studio suite (dinky-client.exe, dinky.exe, and dinky-web).
 .DESCRIPTION
-    Installs dinky-client.exe (and optionally dinky.exe) into the user profile or
-    Program Files, seeds a default TOML v1.1 client config if absent, and adds
-    the bin directory to PATH idempotently.
+    Installs dinky-client.exe (and optionally dinky.exe plus companion .cmd shims including
+    the dinky-web desktop Web UI launcher) into the user profile or Program Files, seeds a
+    default TOML v1.1 client config if absent, and adds the bin directory to PATH idempotently.
 .EXAMPLE
     .\install-windows.ps1
     .\install-windows.ps1 -Mode Client
@@ -117,7 +117,11 @@ if ($Mode -eq "Full") {
         $shimBody = "@echo off`r`n`"%~dp0dinky.exe`" $($kv.Value) %*`r`n"
         Set-Content -Path $shimPath -Value $shimBody -Encoding Ascii -NoNewline
     }
-    Write-Host "Installed companion shims: $($wrappers.Keys -join ', ')" -ForegroundColor Green
+    # dinky-web launcher: bare invocation opens the desktop browser (`web --open`), while explicit flags pass through
+    $webShimPath = Join-Path $installBin "dinky-web.cmd"
+    $webShimBody = "@echo off`r`nif `"%~1`"==`"`" (`r`n  `"%~dp0dinky.exe`" web --open`r`n) else (`r`n  `"%~dp0dinky.exe`" web %*`r`n)`r`n"
+    Set-Content -Path $webShimPath -Value $webShimBody -Encoding Ascii -NoNewline
+    Write-Host "Installed companion shims: $($wrappers.Keys -join ', '), dinky-web" -ForegroundColor Green
 }
 
 # Seed default TOML v1.1 client config if absent

@@ -14,7 +14,7 @@ fi
 # Remove stale unmanaged /usr/local/bin/dinky (and companion symlinks pointing to it)
 # when the packaged /usr/bin/dinky is present so PATH resolves cleanly to /usr/bin/dinky.
 if [ -x /usr/bin/dinky ]; then
-  for wrapper in dinkydump dinkyrestore dinkybackup dinkyexport dinkyadmin dinkycheck dinkytop dinkybench dinkydiff dinkykb dinkyd dinkysync dinkypax; do
+  for wrapper in dinkydump dinkyrestore dinkybackup dinkyexport dinkyadmin dinkycheck dinkytop dinkybench dinkydiff dinkykb dinkyd dinky-web dinkysync dinkypax; do
     if [ -L "/usr/local/bin/$wrapper" ]; then
       target="$(readlink "/usr/local/bin/$wrapper" 2>/dev/null || true)"
       case "$target" in
