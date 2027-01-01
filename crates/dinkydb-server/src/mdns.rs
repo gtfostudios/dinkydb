@@ -279,13 +279,7 @@ pub fn build_mdns_announcement(ad: &MdnsAdvertisement, ttl: u32) -> Vec<u8> {
     pkt.extend_from_slice(&0u16.to_be_bytes());
 
     append_ptr_rr(&mut pkt, DINKY_MDNS_SERVICE_TYPE, &ad.instance_fqdn(), ttl);
-    append_srv_rr(
-        &mut pkt,
-        &ad.instance_fqdn(),
-        ad.port,
-        &ad.host_fqdn(),
-        ttl,
-    );
+    append_srv_rr(&mut pkt, &ad.instance_fqdn(), ad.port, &ad.host_fqdn(), ttl);
     append_txt_rr(&mut pkt, &ad.instance_fqdn(), &ad.txt_entries(), ttl);
     append_a_rr(&mut pkt, &ad.host_fqdn(), ad.ipv4, ttl);
     pkt
@@ -341,7 +335,12 @@ pub fn build_mdns_response(
         ancount += 1;
     }
     if want_ptr {
-        append_ptr_rr(&mut answers, DINKY_MDNS_SERVICE_TYPE, &ad.instance_fqdn(), ttl);
+        append_ptr_rr(
+            &mut answers,
+            DINKY_MDNS_SERVICE_TYPE,
+            &ad.instance_fqdn(),
+            ttl,
+        );
         ancount += 1;
     }
     if want_srv {
@@ -376,7 +375,12 @@ pub fn build_mdns_response(
         arcount += 1;
     }
     if (want_ptr || want_srv) && !want_txt {
-        append_txt_rr(&mut additionals, &ad.instance_fqdn(), &ad.txt_entries(), ttl);
+        append_txt_rr(
+            &mut additionals,
+            &ad.instance_fqdn(),
+            &ad.txt_entries(),
+            ttl,
+        );
         arcount += 1;
     }
     if (want_ptr || want_srv) && !want_a {
@@ -587,8 +591,8 @@ mod tests {
         assert!(resp_str.contains("v=0.4.3"));
 
         // 2. Unrelated service query produces None (silent ignore).
-        let other_q = parse_mdns_questions(&build_mdns_query("_http._tcp.local", QTYPE_PTR, false))
-            .unwrap();
+        let other_q =
+            parse_mdns_questions(&build_mdns_query("_http._tcp.local", QTYPE_PTR, false)).unwrap();
         assert!(build_mdns_response(&ad, &other_q, 120).is_none());
 
         // 3. Live loopback UDP responder round-trip.

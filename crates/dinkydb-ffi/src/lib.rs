@@ -207,11 +207,7 @@ pub(crate) fn exec_handle_json(handle: &DinkyHandle, sql: &str) -> String {
     exec_handle_params_json(handle, sql, &[])
 }
 
-pub(crate) fn exec_handle_params_json(
-    handle: &DinkyHandle,
-    sql: &str,
-    params: &[Value],
-) -> String {
+pub(crate) fn exec_handle_params_json(handle: &DinkyHandle, sql: &str, params: &[Value]) -> String {
     let guard = match handle.inner.lock() {
         Ok(g) => g,
         Err(_) => {
@@ -235,8 +231,8 @@ pub(crate) fn exec_handle_params_json(
 }
 
 pub(crate) fn parse_params_json(params_json: &str) -> Result<Vec<Value>, String> {
-    let parsed: JsonValue = serde_json::from_str(params_json)
-        .map_err(|e| format!("invalid params JSON: {e}"))?;
+    let parsed: JsonValue =
+        serde_json::from_str(params_json).map_err(|e| format!("invalid params JSON: {e}"))?;
     let JsonValue::Array(items) = parsed else {
         return Err("params_json must be a JSON array".to_string());
     };
@@ -280,10 +276,7 @@ fn json_to_value(val: JsonValue) -> Result<Value, String> {
 
 /// Decodes standard RFC 4648 base64 (with optional `=` padding) into raw bytes.
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let bytes: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if bytes.is_empty() {
         return Ok(Vec::new());
     }

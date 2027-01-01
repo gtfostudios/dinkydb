@@ -435,7 +435,12 @@ pub fn validate_username(raw: &str) -> Result<String, String> {
     // Strip optional MySQL-style `@'host'` suffix so `'alice'@'%'` works ergonomically.
     let base = trimmed
         .split_once('@')
-        .map(|(u, _)| u.trim().trim_matches('\'').trim_matches('"').trim_matches('`'))
+        .map(|(u, _)| {
+            u.trim()
+                .trim_matches('\'')
+                .trim_matches('"')
+                .trim_matches('`')
+        })
         .unwrap_or(trimmed);
     if base.is_empty()
         || base.len() > MAX_USERNAME_LEN
@@ -541,10 +546,8 @@ mod tests {
 
     #[test]
     fn auth_store_persists_argon2id_users_and_reloads() {
-        let dir = std::env::temp_dir().join(format!(
-            "dinky_auth_store_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dinky_auth_store_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -552,13 +555,7 @@ mod tests {
             let store = AuthStore::open(&dir).unwrap();
             assert!(!store.has_users());
             store
-                .create_user(
-                    "alice",
-                    "s3cr3t!",
-                    UserRole::Admin,
-                    vec!["*".into()],
-                    false,
-                )
+                .create_user("alice", "s3cr3t!", UserRole::Admin, vec!["*".into()], false)
                 .unwrap();
             store
                 .create_user(
@@ -577,7 +574,9 @@ mod tests {
             assert!(store.verify_user("bob", "readonly-pw").is_none());
             assert!(store.verify_user("bob", "rotated-pw").is_some());
 
-            store.grant_db("bob", Some(UserRole::ReadWrite), "logs").unwrap();
+            store
+                .grant_db("bob", Some(UserRole::ReadWrite), "logs")
+                .unwrap();
             let info = store.verify_user("bob", "rotated-pw").unwrap();
             assert_eq!(info.role, UserRole::ReadWrite);
             assert_eq!(info.databases, vec!["app".to_string(), "logs".to_string()]);

@@ -14,9 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dinkydb_client::{
-    classify_sql, ClientError, DinkyClient, SqlSafetyClass, TlsConfig, UserRole,
-};
+use dinkydb_client::{classify_sql, ClientError, DinkyClient, SqlSafetyClass, TlsConfig, UserRole};
 use dinkydb_server::{
     build_mdns_query, DinkySqlServer, ServerTlsConfig, SqlServerConfig, DINKY_MDNS_SERVICE_TYPE,
 };
@@ -28,8 +26,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("dky-p2-{label}-{}-{id}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dky-p2-{label}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -105,12 +102,17 @@ fn multi_user_argon2id_rbac_grants_password_rotation_and_sql_persistence() {
         .exec_sql("CREATE TABLE secrets (id INT PRIMARY KEY, note TEXT)", &[])
         .unwrap();
     bootstrap2
-        .exec_sql("INSERT INTO secrets (id, note) VALUES (1, 'top-secret')", &[])
+        .exec_sql(
+            "INSERT INTO secrets (id, note) VALUES (1, 'top-secret')",
+            &[],
+        )
         .unwrap();
 
     // Regression: re-authenticating on an existing admin session bound to `secretdb` as a
     // restricted user (`reader`, granted only `appdb`) must detach `secretdb` immediately.
-    bootstrap2.authenticate("reader", "read-pw-1", None).unwrap();
+    bootstrap2
+        .authenticate("reader", "read-pw-1", None)
+        .unwrap();
     assert!(
         bootstrap2.query_sql("SELECT * FROM secrets", &[]).is_err(),
         "re-authenticated restricted principal must not query prior admin DB"
@@ -130,9 +132,7 @@ fn multi_user_argon2id_rbac_grants_password_rotation_and_sql_persistence() {
             .as_deref(),
         Some("top-secret")
     );
-    bootstrap2
-        .select_db("", Some("reader:read-pw-1"))
-        .unwrap();
+    bootstrap2.select_db("", Some("reader:read-pw-1")).unwrap();
     assert!(
         bootstrap2.query_sql("SELECT * FROM secrets", &[]).is_err(),
         "SelectDb re-auth with empty db_name must detach prior admin DB"
@@ -140,7 +140,9 @@ fn multi_user_argon2id_rbac_grants_password_rotation_and_sql_persistence() {
 
     // Wrong password rejected.
     let mut bad = DinkyClient::connect_tcp(addr).unwrap();
-    assert!(bad.authenticate("reader", "wrong-pw", Some("appdb")).is_err());
+    assert!(bad
+        .authenticate("reader", "wrong-pw", Some("appdb"))
+        .is_err());
 
     // Readonly user: can read appdb, blocked on writes, blocked on secretdb, blocked on admin ops.
     let mut ro = DinkyClient::connect_tcp(addr).unwrap();
@@ -149,7 +151,9 @@ fn multi_user_argon2id_rbac_grants_password_rotation_and_sql_persistence() {
         .unwrap();
     assert_eq!(info.role, UserRole::ReadOnly);
     assert_eq!(info.databases, vec!["appdb".to_string()]);
-    let rows = ro.query_sql("SELECT name FROM items WHERE id = 1", &[]).unwrap();
+    let rows = ro
+        .query_sql("SELECT name FROM items WHERE id = 1", &[])
+        .unwrap();
     assert_eq!(rows.rows[0].get_string(0).as_deref(), Some("alpha"));
 
     assert!(ro
@@ -161,7 +165,12 @@ fn multi_user_argon2id_rbac_grants_password_rotation_and_sql_persistence() {
     assert!(ro.list_sessions().is_err());
     assert!(ro.set_password(Some("writer"), "hijack").is_err());
     // ListDatabases only shows databases granted to `reader`.
-    let ro_dbs: Vec<String> = ro.list_databases().unwrap().into_iter().map(|d| d.name).collect();
+    let ro_dbs: Vec<String> = ro
+        .list_databases()
+        .unwrap()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
     assert_eq!(ro_dbs, vec!["appdb".to_string()]);
 
     // Readonly user CAN rotate its own password.
@@ -407,7 +416,9 @@ fn lan_discover_mdns_responder_opt_in_and_txt_records() {
     let expected_fp_txt = format!("fp={}", &fp[..16]);
 
     let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
-    probe.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    probe
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let query = build_mdns_query(DINKY_MDNS_SERVICE_TYPE, 12 /* PTR */, true);
     probe.send_to(&query, mdns_addr).unwrap();
 
@@ -415,7 +426,10 @@ fn lan_discover_mdns_responder_opt_in_and_txt_records() {
     let (n, _) = probe.recv_from(&mut buf).unwrap();
     let body = String::from_utf8_lossy(&buf[..n]);
     assert!(body.contains("tls=1"), "missing tls=1 in mDNS TXT: {body}");
-    assert!(body.contains("auth=1"), "missing auth=1 in mDNS TXT: {body}");
+    assert!(
+        body.contains("auth=1"),
+        "missing auth=1 in mDNS TXT: {body}"
+    );
     assert!(
         body.contains(&expected_fp_txt),
         "missing {expected_fp_txt} in mDNS TXT: {body}"

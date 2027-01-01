@@ -190,7 +190,14 @@ impl ServerCertVerifier for TofuCertVerifier {
 pub(crate) fn build_tls_client_config(
     tls: &TlsConfig,
     addr: SocketAddr,
-) -> Result<(Arc<ClientConfig>, ServerName<'static>, Arc<HandshakeCapture>), ClientError> {
+) -> Result<
+    (
+        Arc<ClientConfig>,
+        ServerName<'static>,
+        Arc<HandshakeCapture>,
+    ),
+    ClientError,
+> {
     // ring compiles cleanly via cc/asm on aarch64-linux-android without cmake/aws-lc-sys.
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());

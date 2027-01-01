@@ -49,10 +49,7 @@ fn parse_iso_datetime_secs(raw: &str) -> Option<i64> {
     }
     let mut rest = &raw[19..];
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits = after_dot
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         rest = &after_dot[digits..];
     }
     let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
